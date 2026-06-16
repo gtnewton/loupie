@@ -1,25 +1,21 @@
 #!/usr/bin/env python3
-"""loupe-preview — Loupie's capture inspector (milestone 4).
+"""loupe-preview — Loupie's capture inspector (milestone 6).
 
 Opens a PNG captured by the Loupie GNOME Shell extension and lets you zoom
-(display only), save a copy, and copy the image to the clipboard. The honest
-pixel grid, rulers, and measurement land in later milestones; this is the
-minimal window the extension hands a capture off to.
+(display only), save a copy, and copy the image to the clipboard. At zoom ≥ 8×
+the image switches to nearest-neighbour rendering (honest blocky pixels) and a
+1px source-pixel grid appears (toggle in the header).
+
+Rulers and measurement land in M7; the pixel-unit toggle (device vs.
+logical/CSS) requires the --scale handoff that is already wired.
 
 Two deliberate choices, both from the build plan's Decisions Log:
-  * Save is a file copy (Gio.File.copy), not a re-encode — the temp PNG already
-    holds the exact native pixels, so re-encoding would only churn compression
-    and metadata for no gain (Decisions Log #4).
-  * Zoom is display-only. The underlying paintable is always the native
-    capture, so zooming past 1:1 shows real detail until it runs out, not an
-    upscaled blur (plan §1).
+  * Save is a file copy (Gio.File.copy), not a re-encode (Decisions Log #4).
+  * Zoom is display-only. The underlying surface is always the native capture
+    (plan §1).
 
 Usage:
-    loupe-preview <image.png> [--scale FACTOR]
-
---scale is the source monitor's scale factor. It is unused at this milestone
-but accepted now so the M5 extension handoff has a stable argv contract; the
-rulers/measure tool (M7) will use it to offer logical/CSS-pixel units.
+    loupe-preview <image.png> [--scale FACTOR] [--logical-size WxH]
 """
 from __future__ import annotations
 
@@ -29,6 +25,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+import cairo
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -40,30 +37,35 @@ logger = logging.getLogger("loupe-preview")
 
 APP_ID = "ca.uvic.hcmc.LoupePreview"
 
-# Display-zoom bounds and step. 1.0 == one source pixel per logical screen
-# pixel; the multiplicative step gives even-feeling +/- and scroll zooming.
 ZOOM_MIN = 0.1
 ZOOM_MAX = 32.0
 ZOOM_STEP = 1.25
 
+# Zoom at which the pixel grid appears and nearest-neighbour filtering kicks in.
+# At 8× each source pixel occupies an 8×8 display-pixel block — large enough
+# for a 1px gridline to be visible without swamping the pixel itself.
+GRID_THRESHOLD = 8.0
+
 
 class PreviewWindow(Adw.ApplicationWindow):
-    """Single-window viewer: header controls + scrollable, zoomable picture."""
+    """Single-window viewer: header controls + scrollable, zoomable canvas."""
 
     def __init__(self, app: Adw.Application, image: Path, scale: float) -> None:
         super().__init__(application=app, title="Loupie")
         self._image = image
         self._scale = scale
         self._zoom = 1.0
+        self._grid_on = True
 
         self.set_default_size(900, 700)
 
-        # The native capture, loaded once. Every zoom is just a resize of the
-        # picture showing this same paintable — the pixels never get re-sampled
-        # on our side, only by the final display scale.
+        # Cairo surface for drawing (nearest-neighbour / grid control).
+        self._surface = cairo.ImageSurface.create_from_png(str(image))
+        self._src_w = self._surface.get_width()
+        self._src_h = self._surface.get_height()
+
+        # Gdk.Texture for clipboard — load once, used only for copy.
         self._texture = Gdk.Texture.new_from_filename(str(image))
-        self._src_w = self._texture.get_width()
-        self._src_h = self._texture.get_height()
 
         toast_overlay = Adw.ToastOverlay()
         self._toasts = toast_overlay
@@ -78,21 +80,16 @@ class PreviewWindow(Adw.ApplicationWindow):
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(self._build_header())
 
-        self._picture = Gtk.Picture.new_for_paintable(self._texture)
-        # The paintable fills exactly the size we request via set_size_request
-        # (driven by zoom). Centre alignment is load-bearing: without it the
-        # ScrolledWindow's viewport stretches a small picture to fill the
-        # viewport and content_fit=FILL scales the image up — so it opens
-        # looking zoomed. CENTRE makes the viewport allocate the picture its
-        # requested size and pad the rest; when zoomed past the viewport it
-        # simply scrolls.
-        self._picture.set_can_shrink(False)
-        self._picture.set_content_fit(Gtk.ContentFit.FILL)
-        self._picture.set_halign(Gtk.Align.CENTER)
-        self._picture.set_valign(Gtk.Align.CENTER)
+        # DrawingArea replaces Gtk.Picture so we can control Cairo filter and
+        # draw the pixel grid. Centre alignment is load-bearing (see M4 notes):
+        # without it the ScrolledWindow stretches the widget to fill the viewport.
+        self._canvas = Gtk.DrawingArea()
+        self._canvas.set_halign(Gtk.Align.CENTER)
+        self._canvas.set_valign(Gtk.Align.CENTER)
+        self._canvas.set_draw_func(self._draw, None)
 
         self._scroller = Gtk.ScrolledWindow()
-        self._scroller.set_child(self._picture)
+        self._scroller.set_child(self._canvas)
         self._scroller.set_hexpand(True)
         self._scroller.set_vexpand(True)
 
@@ -119,35 +116,69 @@ class PreviewWindow(Adw.ApplicationWindow):
         zoom_in.connect("clicked", lambda _b: self._zoom_by(ZOOM_STEP))
         header.pack_start(zoom_in)
 
+        self._grid_btn = Gtk.ToggleButton()
+        self._grid_btn.set_icon_name("view-grid-symbolic")
+        self._grid_btn.set_tooltip_text("Pixel grid (visible at 8× and above)")
+        self._grid_btn.set_active(self._grid_on)
+        self._grid_btn.connect("toggled", self._on_grid_toggled)
+        header.pack_start(self._grid_btn)
+
         save = Gtk.Button.new_from_icon_name("document-save-symbolic")
         save.set_tooltip_text("Save a copy…")
         save.connect("clicked", lambda _b: self._save())
         header.pack_end(save)
 
-        copy = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
-        copy.set_tooltip_text("Copy image to clipboard")
-        copy.connect("clicked", lambda _b: self._copy())
-        header.pack_end(copy)
+        copy_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
+        copy_btn.set_tooltip_text("Copy image to clipboard")
+        copy_btn.connect("clicked", lambda _b: self._copy())
+        header.pack_end(copy_btn)
 
         return header
 
     def _add_scroll_zoom(self) -> None:
-        # Ctrl+scroll zooms; plain scroll is left to the scrolled window for
-        # panning. Vertical scroll only — that's what wheels and two-finger
-        # gestures emit.
         ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
         ctrl.connect("scroll", self._on_scroll)
         self._scroller.add_controller(ctrl)
 
+    # -- drawing --------------------------------------------------------------
+
+    def _draw(self, _area: Gtk.DrawingArea, cr: cairo.Context,
+              _width: int, _height: int, _data: object) -> None:
+        # Work in source-pixel coordinates; the scale transform maps each source
+        # pixel to self._zoom display pixels.
+        cr.scale(self._zoom, self._zoom)
+
+        cr.set_source_surface(self._surface, 0, 0)
+        cr.get_source().set_filter(
+            cairo.Filter.NEAREST if self._zoom >= GRID_THRESHOLD
+            else cairo.Filter.GOOD
+        )
+        cr.paint()
+
+        if self._grid_on and self._zoom >= GRID_THRESHOLD:
+            self._draw_grid(cr)
+
+    def _draw_grid(self, cr: cairo.Context) -> None:
+        # Lines are 1 display pixel wide (1.0 / zoom in source-pixel space).
+        # Draw only interior edges (not the outer border) — range starts at 1.
+        cr.set_line_width(1.0 / self._zoom)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.35)
+
+        for x in range(1, self._src_w):
+            cr.move_to(x, 0)
+            cr.line_to(x, self._src_h)
+        for y in range(1, self._src_h):
+            cr.move_to(0, y)
+            cr.line_to(self._src_w, y)
+
+        cr.stroke()
+
     # -- zoom -----------------------------------------------------------------
 
-    def _on_scroll(self, ctrl: Gtk.EventControllerScroll, _dx: float, dy: float) -> bool:
+    def _on_scroll(self, ctrl: Gtk.EventControllerScroll,
+                   _dx: float, dy: float) -> bool:
         if not (ctrl.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK):
             return Gdk.EVENT_PROPAGATE
-        # Scale by the scroll delta so a mouse-wheel notch (dy ≈ ±1) is one full
-        # ZOOM_STEP, while a touchpad's stream of small deltas each nudge gently
-        # instead of compounding into a runaway zoom. dy > 0 is scroll-down =
-        # zoom out, hence the negative exponent.
         self._zoom_by(ZOOM_STEP ** -dy)
         return Gdk.EVENT_STOP
 
@@ -159,11 +190,18 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._apply_zoom()
 
     def _apply_zoom(self) -> None:
-        self._picture.set_size_request(
+        self._canvas.set_size_request(
             round(self._src_w * self._zoom),
             round(self._src_h * self._zoom),
         )
+        self._canvas.queue_draw()
         self._zoom_label.set_label(f"{round(self._zoom * 100)}%")
+
+    # -- grid toggle ----------------------------------------------------------
+
+    def _on_grid_toggled(self, btn: Gtk.ToggleButton) -> None:
+        self._grid_on = btn.get_active()
+        self._canvas.queue_draw()
 
     # -- actions --------------------------------------------------------------
 
@@ -173,7 +211,8 @@ class PreviewWindow(Adw.ApplicationWindow):
         dialog.set_initial_name(f"loupe-{datetime.now():%Y-%m-%d-%H%M%S}.png")
         dialog.save(self, None, self._on_save_chosen)
 
-    def _on_save_chosen(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+    def _on_save_chosen(self, dialog: Gtk.FileDialog,
+                        result: Gio.AsyncResult) -> None:
         try:
             dest = dialog.save_finish(result)
         except GLib.Error as err:
@@ -181,7 +220,6 @@ class PreviewWindow(Adw.ApplicationWindow):
                 logger.warning("save dialog failed: %s", err.message)
                 self._toast(f"Save failed: {err.message}")
             return
-        # Decisions Log #4: copy the native pixels, don't re-encode them.
         src = Gio.File.new_for_path(str(self._image))
         try:
             src.copy(dest, Gio.FileCopyFlags.OVERWRITE, None, None)
@@ -203,8 +241,6 @@ class PreviewWindow(Adw.ApplicationWindow):
 
 class PreviewApp(Adw.Application):
     def __init__(self, image: Path, scale: float) -> None:
-        # NON_UNIQUE: every capture is its own short-lived process, so a second
-        # launch must open its own window rather than being routed to the first.
         super().__init__(application_id=APP_ID,
                          flags=Gio.ApplicationFlags.NON_UNIQUE)
         self._image = image
@@ -227,8 +263,6 @@ def main(argv: list[str]) -> int:
     if not args.image.is_file():
         parser.error(f"not a file: {args.image}")
 
-    # argparse has consumed our arguments; hand GApplication an empty argv so it
-    # doesn't try to reinterpret the image path as a GApplication option/file.
     app = PreviewApp(args.image, args.scale)
     return app.run([])
 
