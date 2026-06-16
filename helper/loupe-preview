@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""loupe-preview — Loupie's capture inspector (milestone 6).
+"""loupe-preview — Loupie's capture inspector (milestone 7).
 
-Opens a PNG captured by the Loupie GNOME Shell extension and lets you zoom
-(display only), save a copy, and copy the image to the clipboard. At zoom ≥ 8×
-the image switches to nearest-neighbour rendering (honest blocky pixels) and a
-1px source-pixel grid appears (toggle in the header).
+Opens a PNG captured by the Loupie GNOME Shell extension. Features:
+  - Display-only zoom with +/- buttons and Ctrl+scroll (M4)
+  - Save (Gio.File.copy, no re-encode) and copy to clipboard (M4)
+  - Pixel grid at zoom ≥ 8× with nearest-neighbour rendering (M6)
+  - x/y rulers in source-pixel ticks, auto-spaced, scroll-synced (M7)
+  - Device-vs-logical/CSS-pixel toggle for rulers and measure (M7)
+  - Click-drag measure mode: width × height readout via toast (M7)
 
-Rulers and measurement land in M7; the pixel-unit toggle (device vs.
-logical/CSS) requires the --scale handoff that is already wired.
-
-Two deliberate choices, both from the build plan's Decisions Log:
-  * Save is a file copy (Gio.File.copy), not a re-encode (Decisions Log #4).
-  * Zoom is display-only. The underlying surface is always the native capture
-    (plan §1).
+Header: zoom controls | measure toggle | View popover | Save | Copy.
+View popover: pixel grid, rulers, and CSS/device pixel unit.
 
 Usage:
     loupe-preview <image.png> [--scale FACTOR] [--logical-size WxH]
@@ -39,12 +37,12 @@ APP_ID = "ca.uvic.hcmc.LoupePreview"
 
 ZOOM_MIN = 0.1
 ZOOM_MAX = 32.0
-ZOOM_STEP = 1.25
-
-# Zoom at which the pixel grid appears and nearest-neighbour filtering kicks in.
-# At 8× each source pixel occupies an 8×8 display-pixel block — large enough
-# for a 1px gridline to be visible without swamping the pixel itself.
+ZOOM_STEP = 1.05   # 5% per step / scroll event
 GRID_THRESHOLD = 8.0
+
+RULER_SIZE = 24
+TICK_INTERVALS = (1, 5, 10, 50, 100, 200, 500, 1000)
+MIN_LABEL_SPACING = 50
 
 
 class PreviewWindow(Adw.ApplicationWindow):
@@ -56,15 +54,17 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._scale = scale
         self._zoom = 1.0
         self._grid_on = True
+        self._rulers_on = True
+        self._unit = 'logical'
+        self._measure_on = False
+        self._measure_start: tuple[float, float] | None = None
+        self._measure_end: tuple[float, float] | None = None
 
         self.set_default_size(900, 700)
 
-        # Cairo surface for drawing (nearest-neighbour / grid control).
         self._surface = cairo.ImageSurface.create_from_png(str(image))
         self._src_w = self._surface.get_width()
         self._src_h = self._surface.get_height()
-
-        # Gdk.Texture for clipboard — load once, used only for copy.
         self._texture = Gdk.Texture.new_from_filename(str(image))
 
         toast_overlay = Adw.ToastOverlay()
@@ -72,6 +72,7 @@ class PreviewWindow(Adw.ApplicationWindow):
         self.set_content(self._build_layout(toast_overlay))
 
         self._add_scroll_zoom()
+        self._add_measure_gesture()
         self._apply_zoom()
 
     # -- layout ---------------------------------------------------------------
@@ -80,20 +81,42 @@ class PreviewWindow(Adw.ApplicationWindow):
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(self._build_header())
 
-        # DrawingArea replaces Gtk.Picture so we can control Cairo filter and
-        # draw the pixel grid. Centre alignment is load-bearing (see M4 notes):
-        # without it the ScrolledWindow stretches the widget to fill the viewport.
         self._canvas = Gtk.DrawingArea()
         self._canvas.set_halign(Gtk.Align.CENTER)
         self._canvas.set_valign(Gtk.Align.CENTER)
-        self._canvas.set_draw_func(self._draw, None)
+        self._canvas.set_draw_func(self._draw_canvas, None)
 
         self._scroller = Gtk.ScrolledWindow()
         self._scroller.set_child(self._canvas)
         self._scroller.set_hexpand(True)
         self._scroller.set_vexpand(True)
 
-        toolbar.set_content(self._scroller)
+        hadj = self._scroller.get_hadjustment()
+        vadj = self._scroller.get_vadjustment()
+        hadj.connect("value-changed", lambda _: self._x_ruler.queue_draw())
+        vadj.connect("value-changed", lambda _: self._y_ruler.queue_draw())
+
+        self._corner = Gtk.DrawingArea()
+        self._corner.set_size_request(RULER_SIZE, RULER_SIZE)
+        self._corner.set_draw_func(self._draw_corner, None)
+
+        self._x_ruler = Gtk.DrawingArea()
+        self._x_ruler.set_size_request(-1, RULER_SIZE)
+        self._x_ruler.set_hexpand(True)
+        self._x_ruler.set_draw_func(self._draw_x_ruler, None)
+
+        self._y_ruler = Gtk.DrawingArea()
+        self._y_ruler.set_size_request(RULER_SIZE, -1)
+        self._y_ruler.set_vexpand(True)
+        self._y_ruler.set_draw_func(self._draw_y_ruler, None)
+
+        grid = Gtk.Grid()
+        grid.attach(self._corner,   0, 0, 1, 1)
+        grid.attach(self._x_ruler,  1, 0, 1, 1)
+        grid.attach(self._y_ruler,  0, 1, 1, 1)
+        grid.attach(self._scroller, 1, 1, 1, 1)
+
+        toolbar.set_content(grid)
         toast_overlay.set_child(toolbar)
         return toast_overlay
 
@@ -116,12 +139,18 @@ class PreviewWindow(Adw.ApplicationWindow):
         zoom_in.connect("clicked", lambda _b: self._zoom_by(ZOOM_STEP))
         header.pack_start(zoom_in)
 
-        self._grid_btn = Gtk.ToggleButton()
-        self._grid_btn.set_icon_name("view-grid-symbolic")
-        self._grid_btn.set_tooltip_text("Pixel grid (visible at 8× and above)")
-        self._grid_btn.set_active(self._grid_on)
-        self._grid_btn.connect("toggled", self._on_grid_toggled)
-        header.pack_start(self._grid_btn)
+        self._measure_btn = Gtk.ToggleButton()
+        self._measure_btn.set_icon_name("draw-rectangle-symbolic")
+        self._measure_btn.set_tooltip_text("Measure mode: drag to measure a region")
+        self._measure_btn.set_active(self._measure_on)
+        self._measure_btn.connect("toggled", self._on_measure_toggled)
+        header.pack_start(self._measure_btn)
+
+        view_btn = Gtk.MenuButton()
+        view_btn.set_icon_name("view-more-symbolic")
+        view_btn.set_tooltip_text("View options")
+        view_btn.set_popover(self._build_view_popover())
+        header.pack_start(view_btn)
 
         save = Gtk.Button.new_from_icon_name("document-save-symbolic")
         save.set_tooltip_text("Save a copy…")
@@ -135,42 +164,180 @@ class PreviewWindow(Adw.ApplicationWindow):
 
         return header
 
+    def _build_view_popover(self) -> Gtk.Popover:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_margin_top(8)
+        box.set_margin_bottom(8)
+        box.set_margin_start(8)
+        box.set_margin_end(8)
+
+        box.append(self._switch_row(
+            "Pixel grid", self._grid_on, self._on_grid_switch))
+        box.append(self._switch_row(
+            "Rulers", self._rulers_on, self._on_rulers_switch))
+        box.append(self._switch_row(
+            "CSS pixels", self._unit == 'logical', self._on_unit_switch))
+
+        popover = Gtk.Popover()
+        popover.set_child(box)
+        return popover
+
+    def _switch_row(self, label: str, active: bool,
+                    handler) -> Gtk.Box:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        row.set_margin_top(2)
+        row.set_margin_bottom(2)
+        lbl = Gtk.Label(label=label)
+        lbl.set_hexpand(True)
+        lbl.set_halign(Gtk.Align.START)
+        sw = Gtk.Switch()
+        sw.set_active(active)
+        sw.set_valign(Gtk.Align.CENTER)
+        sw.connect("notify::active", handler)
+        row.append(lbl)
+        row.append(sw)
+        return row
+
     def _add_scroll_zoom(self) -> None:
         ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
         ctrl.connect("scroll", self._on_scroll)
         self._scroller.add_controller(ctrl)
 
-    # -- drawing --------------------------------------------------------------
+    def _add_measure_gesture(self) -> None:
+        self._measure_gesture = Gtk.GestureDrag.new()
+        self._measure_gesture.set_button(1)
+        self._measure_gesture.set_propagation_phase(Gtk.PropagationPhase.NONE)
+        self._measure_gesture.connect("drag-begin", self._on_measure_begin)
+        self._measure_gesture.connect("drag-update", self._on_measure_update)
+        self._measure_gesture.connect("drag-end", self._on_measure_end)
+        self._canvas.add_controller(self._measure_gesture)
 
-    def _draw(self, _area: Gtk.DrawingArea, cr: cairo.Context,
-              _width: int, _height: int, _data: object) -> None:
-        # Work in source-pixel coordinates; the scale transform maps each source
-        # pixel to self._zoom display pixels.
+    # -- canvas drawing -------------------------------------------------------
+
+    def _draw_canvas(self, _area: Gtk.DrawingArea, cr: cairo.Context,
+                     _w: int, _h: int, _data: object) -> None:
+        cr.save()
         cr.scale(self._zoom, self._zoom)
-
         cr.set_source_surface(self._surface, 0, 0)
         cr.get_source().set_filter(
             cairo.Filter.NEAREST if self._zoom >= GRID_THRESHOLD
             else cairo.Filter.GOOD
         )
         cr.paint()
-
         if self._grid_on and self._zoom >= GRID_THRESHOLD:
             self._draw_grid(cr)
+        cr.restore()
+
+        if self._measure_on and self._measure_start and self._measure_end:
+            self._draw_measure_rect(cr)
 
     def _draw_grid(self, cr: cairo.Context) -> None:
-        # Lines are 1 display pixel wide (1.0 / zoom in source-pixel space).
-        # Draw only interior edges (not the outer border) — range starts at 1.
         cr.set_line_width(1.0 / self._zoom)
         cr.set_source_rgba(0.0, 0.0, 0.0, 0.35)
-
         for x in range(1, self._src_w):
             cr.move_to(x, 0)
             cr.line_to(x, self._src_h)
         for y in range(1, self._src_h):
             cr.move_to(0, y)
             cr.line_to(self._src_w, y)
+        cr.stroke()
 
+    def _draw_measure_rect(self, cr: cairo.Context) -> None:
+        assert self._measure_start and self._measure_end
+        sx, sy = self._measure_start
+        ex, ey = self._measure_end
+        x, y = min(sx, ex), min(sy, ey)
+        w, h = abs(ex - sx), abs(ey - sy)
+        if w < 1 or h < 1:
+            return
+        cr.set_line_width(1.5)
+        cr.set_dash([4.0, 4.0])
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.9)
+        cr.rectangle(x, y, w, h)
+        cr.stroke()
+        cr.set_dash([4.0, 4.0], 4.0)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.8)
+        cr.rectangle(x, y, w, h)
+        cr.stroke()
+        cr.set_dash([])
+
+    # -- ruler drawing --------------------------------------------------------
+
+    def _draw_corner(self, _area: Gtk.DrawingArea, cr: cairo.Context,
+                     _w: int, _h: int, _data: object) -> None:
+        cr.set_source_rgb(0.93, 0.93, 0.93)
+        cr.paint()
+
+    def _draw_x_ruler(self, _area: Gtk.DrawingArea, cr: cairo.Context,
+                      width: int, height: int, _data: object) -> None:
+        scroll_x = self._scroller.get_hadjustment().get_value()
+        interval = self._tick_interval()
+
+        cr.set_source_rgb(0.93, 0.93, 0.93)
+        cr.paint()
+        cr.set_source_rgb(0.7, 0.7, 0.7)
+        cr.set_line_width(1.0)
+        cr.move_to(0, height - 0.5)
+        cr.line_to(width, height - 0.5)
+        cr.stroke()
+
+        cr.set_source_rgb(0.2, 0.2, 0.2)
+        cr.set_font_size(9)
+        cr.select_font_face("monospace", cairo.FontSlant.NORMAL,
+                            cairo.FontWeight.NORMAL)
+
+        ticks: list[tuple[float, float, float, float]] = []
+        for px in range(0, self._src_w + 1, interval):
+            vx = px * self._zoom - scroll_x
+            if vx < -20 or vx > width + 20:
+                continue
+            ticks.append((vx, height - 1, vx, height - 9))
+            label = str(self._to_unit(px))
+            ext = cr.text_extents(label)
+            lx = vx - ext.width / 2
+            if lx >= 0 and lx + ext.width <= width:
+                cr.move_to(lx, height - 11)
+                cr.show_text(label)
+
+        for x0, y0, x1, y1 in ticks:
+            cr.move_to(x0, y0)
+            cr.line_to(x1, y1)
+        cr.stroke()
+
+    def _draw_y_ruler(self, _area: Gtk.DrawingArea, cr: cairo.Context,
+                      width: int, height: int, _data: object) -> None:
+        scroll_y = self._scroller.get_vadjustment().get_value()
+        interval = self._tick_interval()
+
+        cr.set_source_rgb(0.93, 0.93, 0.93)
+        cr.paint()
+        cr.set_source_rgb(0.7, 0.7, 0.7)
+        cr.set_line_width(1.0)
+        cr.move_to(width - 0.5, 0)
+        cr.line_to(width - 0.5, height)
+        cr.stroke()
+
+        cr.set_source_rgb(0.2, 0.2, 0.2)
+        cr.set_font_size(9)
+        cr.select_font_face("monospace", cairo.FontSlant.NORMAL,
+                            cairo.FontWeight.NORMAL)
+
+        ticks: list[tuple[float, float, float, float]] = []
+        for py in range(0, self._src_h + 1, interval):
+            vy = py * self._zoom - scroll_y
+            if vy < -20 or vy > height + 20:
+                continue
+            ticks.append((width - 1, vy, width - 9, vy))
+            label = str(self._to_unit(py))
+            ext = cr.text_extents(label)
+            ly = vy + ext.height / 2
+            if ly - ext.height >= 0 and ly <= height:
+                cr.move_to(width - 11 - ext.width, ly)
+                cr.show_text(label)
+
+        for x0, y0, x1, y1 in ticks:
+            cr.move_to(x0, y0)
+            cr.line_to(x1, y1)
         cr.stroke()
 
     # -- zoom -----------------------------------------------------------------
@@ -179,7 +346,9 @@ class PreviewWindow(Adw.ApplicationWindow):
                    _dx: float, dy: float) -> bool:
         if not (ctrl.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK):
             return Gdk.EVENT_PROPAGATE
-        self._zoom_by(ZOOM_STEP ** -dy)
+        # Clamp to ±1 so a single high-velocity touchpad event is at most one
+        # full ZOOM_STEP, preventing runaway zoom.
+        self._zoom_by(ZOOM_STEP ** -max(-1.0, min(1.0, dy)))
         return Gdk.EVENT_STOP
 
     def _zoom_by(self, factor: float) -> None:
@@ -195,12 +364,83 @@ class PreviewWindow(Adw.ApplicationWindow):
             round(self._src_h * self._zoom),
         )
         self._canvas.queue_draw()
+        self._x_ruler.queue_draw()
+        self._y_ruler.queue_draw()
         self._zoom_label.set_label(f"{round(self._zoom * 100)}%")
 
-    # -- grid toggle ----------------------------------------------------------
+    # -- coordinates ----------------------------------------------------------
 
-    def _on_grid_toggled(self, btn: Gtk.ToggleButton) -> None:
-        self._grid_on = btn.get_active()
+    def _tick_interval(self) -> int:
+        for interval in TICK_INTERVALS:
+            if interval * self._zoom >= MIN_LABEL_SPACING:
+                return interval
+        return TICK_INTERVALS[-1]
+
+    def _to_unit(self, source_px: int) -> int:
+        if self._unit == 'logical' and self._scale != 1.0:
+            return round(source_px / self._scale)
+        return source_px
+
+    def _source_to_display(self, src_px: float) -> float:
+        if self._unit == 'logical' and self._scale != 1.0:
+            return src_px / self._scale
+        return src_px
+
+    # -- view popover switches ------------------------------------------------
+
+    def _on_grid_switch(self, sw: Gtk.Switch, _param: object) -> None:
+        self._grid_on = sw.get_active()
+        self._canvas.queue_draw()
+
+    def _on_rulers_switch(self, sw: Gtk.Switch, _param: object) -> None:
+        self._rulers_on = sw.get_active()
+        self._corner.set_visible(self._rulers_on)
+        self._x_ruler.set_visible(self._rulers_on)
+        self._y_ruler.set_visible(self._rulers_on)
+
+    def _on_unit_switch(self, sw: Gtk.Switch, _param: object) -> None:
+        self._unit = 'logical' if sw.get_active() else 'device'
+        self._x_ruler.queue_draw()
+        self._y_ruler.queue_draw()
+
+    # -- measure toggle -------------------------------------------------------
+
+    def _on_measure_toggled(self, btn: Gtk.ToggleButton) -> None:
+        self._measure_on = btn.get_active()
+        phase = (Gtk.PropagationPhase.BUBBLE if self._measure_on
+                 else Gtk.PropagationPhase.NONE)
+        self._measure_gesture.set_propagation_phase(phase)
+        if not self._measure_on:
+            self._measure_start = None
+            self._measure_end = None
+            self._canvas.queue_draw()
+
+    # -- measure gesture ------------------------------------------------------
+
+    def _on_measure_begin(self, _gesture: Gtk.GestureDrag,
+                          sx: float, sy: float) -> None:
+        self._measure_start = (sx, sy)
+        self._measure_end = (sx, sy)
+        self._canvas.queue_draw()
+
+    def _on_measure_update(self, _gesture: Gtk.GestureDrag,
+                           ox: float, oy: float) -> None:
+        if self._measure_start:
+            bx, by = self._measure_start
+            self._measure_end = (bx + ox, by + oy)
+            self._canvas.queue_draw()
+
+    def _on_measure_end(self, _gesture: Gtk.GestureDrag,
+                        ox: float, oy: float) -> None:
+        if self._measure_start and self._measure_end:
+            sx, sy = self._measure_start
+            ex, ey = self._measure_end
+            w = self._source_to_display(abs(ex - sx) / self._zoom)
+            h = self._source_to_display(abs(ey - sy) / self._zoom)
+            unit = "CSS px" if self._unit == 'logical' else "dev px"
+            self._toast(f"{round(w)} × {round(h)} {unit}")
+        self._measure_start = None
+        self._measure_end = None
         self._canvas.queue_draw()
 
     # -- actions --------------------------------------------------------------
@@ -255,7 +495,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Inspect a Loupie capture.")
     parser.add_argument("image", type=Path, help="PNG file to inspect")
     parser.add_argument("--scale", type=float, default=1.0,
-                        help="source monitor scale factor (reserved for M7)")
+                        help="source monitor scale factor")
     parser.add_argument("--logical-size", default=None, metavar="WxH",
                         help="logical size of the source region (reserved for M7)")
     args = parser.parse_args(argv[1:])

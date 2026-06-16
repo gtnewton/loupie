@@ -477,6 +477,8 @@ Why two processes:
    device-vs-logical-pixel toggle (default logical/CSS), and the click-drag
    width × height measure readout. All three share one coordinate source with the
    grid.
+   ✅ **done (2026-06-16)** — rulers as separate widgets in Gtk.Grid, measure via
+   GestureDrag, view options in a popover. ZOOM_STEP 5%.
 8. **Compatibility pass**: test on GNOME 48 and 50; pin the `Shell.Screenshot`
    signature against the 46 source; fix the 46-strictest issues; finalise
    `metadata.json` `shell-version`.
