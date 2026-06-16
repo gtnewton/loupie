@@ -118,11 +118,13 @@ export default class LoupieExtension extends Extension {
     // display and, in a nested dev session, open on the real desktop instead.
     _launchHelper(path, region) {
         try {
+            const unit = this._settings.get_string('default-unit');
             const cmd =
                 `${GLib.shell_quote(this._resolveHelper())} ` +
                 `${GLib.shell_quote(path)} ` +
                 `--scale ${region.scale} ` +
-                `--logical-size ${Math.round(region.width)}x${Math.round(region.height)}`;
+                `--logical-size ${Math.round(region.width)}x${Math.round(region.height)} ` +
+                `--default-unit ${unit}`;
             const appInfo = Gio.AppInfo.create_from_commandline(
                 cmd, 'Loupie Preview', Gio.AppInfoCreateFlags.NONE);
             appInfo.launch([], global.create_app_launch_context(0, -1));
@@ -132,13 +134,14 @@ export default class LoupieExtension extends Extension {
         }
     }
 
-    // Locate the loupe-preview executable. In a dev install the extension dir is
-    // a symlink into the repo, so the helper is the repo's helper/loupe-preview
-    // — resolve it via the symlink target. Otherwise fall back to a PATH lookup
-    // (release: loupe-preview installed on PATH — plan open item #5).
+    // Locate loupe-preview. Three locations in priority order:
+    //   1. Dev install: extension dir is a symlink into the repo → helper/loupe-preview
+    //   2. Release install: loupe-preview packed alongside extension.js in this.path
+    //   3. Last resort: PATH lookup
     _resolveHelper() {
         try {
-            const info = Gio.File.new_for_path(this.path).query_info(
+            const extDir = Gio.File.new_for_path(this.path);
+            const info = extDir.query_info(
                 'standard::symlink-target',
                 Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
             const target = info.get_symlink_target();
@@ -148,8 +151,12 @@ export default class LoupieExtension extends Extension {
                 if (helper.query_exists(null))
                     return helper.get_path();
             }
+            // Packed release: helper lands in the same directory as extension.js
+            const packed = extDir.get_child('loupe-preview');
+            if (packed.query_exists(null))
+                return packed.get_path();
         } catch {
-            // Not a symlink, or path resolution failed — use PATH.
+            // Path resolution failed — fall through.
         }
         return 'loupe-preview';
     }

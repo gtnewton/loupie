@@ -11,5 +11,18 @@
         extension never writes to the desktop or media-keys schemas.
       </description>
     </key>
+    <key name="default-unit" type="s">
+      <choices>
+        <choice value="logical"/>
+        <choice value="device"/>
+      </choices>
+      <default>'logical'</default>
+      <summary>Default pixel unit in the helper</summary>
+      <description>
+        Whether the helper's rulers and measure readout default to CSS/logical
+        pixels ('logical') or device pixels ('device'). Passed to loupe-preview
+        on launch; the user can toggle per-session from the View popover.
+      </description>
+    </key>
   </schema>
 </schemalist>

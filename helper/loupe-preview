@@ -48,14 +48,15 @@ MIN_LABEL_SPACING = 50
 class PreviewWindow(Adw.ApplicationWindow):
     """Single-window viewer: header controls + scrollable, zoomable canvas."""
 
-    def __init__(self, app: Adw.Application, image: Path, scale: float) -> None:
+    def __init__(self, app: Adw.Application, image: Path, scale: float,
+                 default_unit: str = 'logical') -> None:
         super().__init__(application=app, title="Loupie")
         self._image = image
         self._scale = scale
         self._zoom = 1.0
         self._grid_on = True
         self._rulers_on = True
-        self._unit = 'logical'
+        self._unit = default_unit
         self._measure_on = False
         self._measure_start: tuple[float, float] | None = None
         self._measure_end: tuple[float, float] | None = None
@@ -480,14 +481,17 @@ class PreviewWindow(Adw.ApplicationWindow):
 
 
 class PreviewApp(Adw.Application):
-    def __init__(self, image: Path, scale: float) -> None:
+    def __init__(self, image: Path, scale: float,
+                 default_unit: str = 'logical') -> None:
         super().__init__(application_id=APP_ID,
                          flags=Gio.ApplicationFlags.NON_UNIQUE)
         self._image = image
         self._scale = scale
+        self._default_unit = default_unit
 
     def do_activate(self) -> None:
-        PreviewWindow(self, self._image, self._scale).present()
+        PreviewWindow(self, self._image, self._scale,
+                      self._default_unit).present()
 
 
 def main(argv: list[str]) -> int:
@@ -497,13 +501,16 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--scale", type=float, default=1.0,
                         help="source monitor scale factor")
     parser.add_argument("--logical-size", default=None, metavar="WxH",
-                        help="logical size of the source region (reserved for M7)")
+                        help="logical size of the source region")
+    parser.add_argument("--default-unit", choices=("logical", "device"),
+                        default="logical",
+                        help="initial pixel unit for rulers and measure readout")
     args = parser.parse_args(argv[1:])
 
     if not args.image.is_file():
         parser.error(f"not a file: {args.image}")
 
-    app = PreviewApp(args.image, args.scale)
+    app = PreviewApp(args.image, args.scale, args.default_unit)
     return app.run([])
 
 
