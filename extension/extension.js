@@ -17,6 +17,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {SelectionOverlay} from './selection.js';
+import {captureRegion} from './capture.js';
 
 const TOGGLE_KEY = 'toggle-loupie';
 
@@ -92,14 +93,32 @@ export default class LoupieExtension extends Extension {
     }
 
     _onRegionSelected(region) {
+        // The overlay has already torn itself down (actors destroyed, grab
+        // popped) before calling back, so its dim layer is out of the scene
+        // graph and won't appear in the capture frame (plan §4.7).
         this._overlay = null;
-        // Milestone 3 captures this region via Shell.Screenshot and launches the
-        // helper. For now, confirm the geometry handoff is sane.
-        console.log(`[loupie] region ${region.width}×${region.height} at ` +
-            `(${region.x}, ${region.y}) on monitor ${region.monitorIndex} ` +
-            `scale ${region.scale}`);
-        Main.notify('Loupie',
-            `Selected ${region.width}×${region.height} (capture lands in M3)`);
+        captureRegion(region)
+            .then(({path, area}) => {
+                console.log(`[loupie] captured ${area.width}×${area.height} ` +
+                    `to ${path}`);
+                this._openCapture(path);
+            })
+            .catch((e) => {
+                logError(e, '[loupie] capture failed');
+                Main.notifyError('Loupie', `Capture failed: ${e.message}`);
+            });
+    }
+
+    _openCapture(path) {
+        // M3 verification: open the PNG in the system image viewer to eyeball
+        // pixels and HiDPI geometry. The GTK4 helper handoff replaces this in M5.
+        try {
+            const uri = Gio.File.new_for_path(path).get_uri();
+            const ctx = global.create_app_launch_context(0, -1);
+            Gio.AppInfo.launch_default_for_uri(uri, ctx);
+        } catch (e) {
+            logError(e, '[loupie] failed to open capture');
+        }
     }
 
     _onSelectionCancelled() {
