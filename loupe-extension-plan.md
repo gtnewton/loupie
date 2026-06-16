@@ -467,6 +467,7 @@ Why two processes:
 4. **Helper app**: standalone GTK4/libadwaita window that takes a PNG path, shows
    it, zooms (display only), saves (`Gio.File.copy`), copies (in-memory texture).
    Built and iterated entirely outside the Shell.
+   ✅ **done (2026-06-16)** — `helper/loupe-preview`.
 5. **Wire handoff**: extension launches the helper with the temp path, **plus the
    source scale factor and logical region size** on argv.
 6. **Pixel grid** in the helper at high display zoom.
