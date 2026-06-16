@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""loupe-preview — Loupie's capture inspector (milestone 4).
+
+Opens a PNG captured by the Loupie GNOME Shell extension and lets you zoom
+(display only), save a copy, and copy the image to the clipboard. The honest
+pixel grid, rulers, and measurement land in later milestones; this is the
+minimal window the extension hands a capture off to.
+
+Two deliberate choices, both from the build plan's Decisions Log:
+  * Save is a file copy (Gio.File.copy), not a re-encode — the temp PNG already
+    holds the exact native pixels, so re-encoding would only churn compression
+    and metadata for no gain (Decisions Log #4).
+  * Zoom is display-only. The underlying paintable is always the native
+    capture, so zooming past 1:1 shows real detail until it runs out, not an
+    upscaled blur (plan §1).
+
+Usage:
+    loupe-preview <image.png> [--scale FACTOR]
+
+--scale is the source monitor's scale factor. It is unused at this milestone
+but accepted now so the M5 extension handoff has a stable argv contract; the
+rulers/measure tool (M7) will use it to offer logical/CSS-pixel units.
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
+
+logger = logging.getLogger("loupe-preview")
+
+APP_ID = "ca.uvic.hcmc.LoupePreview"
+
+# Display-zoom bounds and step. 1.0 == one source pixel per logical screen
+# pixel; the multiplicative step gives even-feeling +/- and scroll zooming.
+ZOOM_MIN = 0.1
+ZOOM_MAX = 32.0
+ZOOM_STEP = 1.25
+
+
+class PreviewWindow(Adw.ApplicationWindow):
+    """Single-window viewer: header controls + scrollable, zoomable picture."""
+
+    def __init__(self, app: Adw.Application, image: Path, scale: float) -> None:
+        super().__init__(application=app, title="Loupie")
+        self._image = image
+        self._scale = scale
+        self._zoom = 1.0
+
+        self.set_default_size(900, 700)
+
+        # The native capture, loaded once. Every zoom is just a resize of the
+        # picture showing this same paintable — the pixels never get re-sampled
+        # on our side, only by the final display scale.
+        self._texture = Gdk.Texture.new_from_filename(str(image))
+        self._src_w = self._texture.get_width()
+        self._src_h = self._texture.get_height()
+
+        toast_overlay = Adw.ToastOverlay()
+        self._toasts = toast_overlay
+        self.set_content(self._build_layout(toast_overlay))
+
+        self._add_scroll_zoom()
+        self._apply_zoom()
+
+    # -- layout ---------------------------------------------------------------
+
+    def _build_layout(self, toast_overlay: Adw.ToastOverlay) -> Gtk.Widget:
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(self._build_header())
+
+        self._picture = Gtk.Picture.new_for_paintable(self._texture)
+        # The paintable fills exactly the size we request via set_size_request
+        # (driven by zoom). Centre alignment is load-bearing: without it the
+        # ScrolledWindow's viewport stretches a small picture to fill the
+        # viewport and content_fit=FILL scales the image up — so it opens
+        # looking zoomed. CENTRE makes the viewport allocate the picture its
+        # requested size and pad the rest; when zoomed past the viewport it
+        # simply scrolls.
+        self._picture.set_can_shrink(False)
+        self._picture.set_content_fit(Gtk.ContentFit.FILL)
+        self._picture.set_halign(Gtk.Align.CENTER)
+        self._picture.set_valign(Gtk.Align.CENTER)
+
+        self._scroller = Gtk.ScrolledWindow()
+        self._scroller.set_child(self._picture)
+        self._scroller.set_hexpand(True)
+        self._scroller.set_vexpand(True)
+
+        toolbar.set_content(self._scroller)
+        toast_overlay.set_child(toolbar)
+        return toast_overlay
+
+    def _build_header(self) -> Adw.HeaderBar:
+        header = Adw.HeaderBar()
+
+        zoom_out = Gtk.Button.new_from_icon_name("zoom-out-symbolic")
+        zoom_out.set_tooltip_text("Zoom out")
+        zoom_out.connect("clicked", lambda _b: self._zoom_by(1 / ZOOM_STEP))
+        header.pack_start(zoom_out)
+
+        self._zoom_label = Gtk.Button(label="100%")
+        self._zoom_label.set_tooltip_text("Reset to 1:1")
+        self._zoom_label.add_css_class("flat")
+        self._zoom_label.connect("clicked", lambda _b: self._set_zoom(1.0))
+        header.pack_start(self._zoom_label)
+
+        zoom_in = Gtk.Button.new_from_icon_name("zoom-in-symbolic")
+        zoom_in.set_tooltip_text("Zoom in")
+        zoom_in.connect("clicked", lambda _b: self._zoom_by(ZOOM_STEP))
+        header.pack_start(zoom_in)
+
+        save = Gtk.Button.new_from_icon_name("document-save-symbolic")
+        save.set_tooltip_text("Save a copy…")
+        save.connect("clicked", lambda _b: self._save())
+        header.pack_end(save)
+
+        copy = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
+        copy.set_tooltip_text("Copy image to clipboard")
+        copy.connect("clicked", lambda _b: self._copy())
+        header.pack_end(copy)
+
+        return header
+
+    def _add_scroll_zoom(self) -> None:
+        # Ctrl+scroll zooms; plain scroll is left to the scrolled window for
+        # panning. Vertical scroll only — that's what wheels and two-finger
+        # gestures emit.
+        ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        ctrl.connect("scroll", self._on_scroll)
+        self._scroller.add_controller(ctrl)
+
+    # -- zoom -----------------------------------------------------------------
+
+    def _on_scroll(self, ctrl: Gtk.EventControllerScroll, _dx: float, dy: float) -> bool:
+        if not (ctrl.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK):
+            return Gdk.EVENT_PROPAGATE
+        # Scale by the scroll delta so a mouse-wheel notch (dy ≈ ±1) is one full
+        # ZOOM_STEP, while a touchpad's stream of small deltas each nudge gently
+        # instead of compounding into a runaway zoom. dy > 0 is scroll-down =
+        # zoom out, hence the negative exponent.
+        self._zoom_by(ZOOM_STEP ** -dy)
+        return Gdk.EVENT_STOP
+
+    def _zoom_by(self, factor: float) -> None:
+        self._set_zoom(self._zoom * factor)
+
+    def _set_zoom(self, zoom: float) -> None:
+        self._zoom = min(ZOOM_MAX, max(ZOOM_MIN, zoom))
+        self._apply_zoom()
+
+    def _apply_zoom(self) -> None:
+        self._picture.set_size_request(
+            round(self._src_w * self._zoom),
+            round(self._src_h * self._zoom),
+        )
+        self._zoom_label.set_label(f"{round(self._zoom * 100)}%")
+
+    # -- actions --------------------------------------------------------------
+
+    def _save(self) -> None:
+        dialog = Gtk.FileDialog()
+        dialog.set_title("Save a copy")
+        dialog.set_initial_name(f"loupe-{datetime.now():%Y-%m-%d-%H%M%S}.png")
+        dialog.save(self, None, self._on_save_chosen)
+
+    def _on_save_chosen(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            dest = dialog.save_finish(result)
+        except GLib.Error as err:
+            if not err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                logger.warning("save dialog failed: %s", err.message)
+                self._toast(f"Save failed: {err.message}")
+            return
+        # Decisions Log #4: copy the native pixels, don't re-encode them.
+        src = Gio.File.new_for_path(str(self._image))
+        try:
+            src.copy(dest, Gio.FileCopyFlags.OVERWRITE, None, None)
+        except GLib.Error as err:
+            logger.warning("copy failed: %s", err.message)
+            self._toast(f"Save failed: {err.message}")
+            return
+        self._toast("Saved")
+
+    def _copy(self) -> None:
+        value = GObject.Value(Gdk.Texture, self._texture)
+        provider = Gdk.ContentProvider.new_for_value(value)
+        self.get_clipboard().set_content(provider)
+        self._toast("Copied")
+
+    def _toast(self, message: str) -> None:
+        self._toasts.add_toast(Adw.Toast.new(message))
+
+
+class PreviewApp(Adw.Application):
+    def __init__(self, image: Path, scale: float) -> None:
+        # NON_UNIQUE: every capture is its own short-lived process, so a second
+        # launch must open its own window rather than being routed to the first.
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self._image = image
+        self._scale = scale
+
+    def do_activate(self) -> None:
+        PreviewWindow(self, self._image, self._scale).present()
+
+
+def main(argv: list[str]) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
+    parser = argparse.ArgumentParser(description="Inspect a Loupie capture.")
+    parser.add_argument("image", type=Path, help="PNG file to inspect")
+    parser.add_argument("--scale", type=float, default=1.0,
+                        help="source monitor scale factor (reserved for M7)")
+    args = parser.parse_args(argv[1:])
+
+    if not args.image.is_file():
+        parser.error(f"not a file: {args.image}")
+
+    # argparse has consumed our arguments; hand GApplication an empty argv so it
+    # doesn't try to reinterpret the image path as a GApplication option/file.
+    app = PreviewApp(args.image, args.scale)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
