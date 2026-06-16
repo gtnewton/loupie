@@ -470,6 +470,7 @@ Why two processes:
    ✅ **done (2026-06-16)** — `helper/loupe-preview`.
 5. **Wire handoff**: extension launches the helper with the temp path, **plus the
    source scale factor and logical region size** on argv.
+   ✅ **done (2026-06-16)** — `extension.js` `_launchHelper()`/`_resolveHelper()`.
 6. **Pixel grid** in the helper at high display zoom.
 7. **Rulers + measure mode** in the helper: x/y rulers in source-pixel ticks, a
    device-vs-logical-pixel toggle (default logical/CSS), and the click-drag

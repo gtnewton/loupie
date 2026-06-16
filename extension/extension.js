@@ -7,6 +7,7 @@
 
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -101,7 +102,7 @@ export default class LoupieExtension extends Extension {
             .then(({path, area}) => {
                 console.log(`[loupie] captured ${area.width}×${area.height} ` +
                     `to ${path}`);
-                this._openCapture(path);
+                this._launchHelper(path, region);
             })
             .catch((e) => {
                 logError(e, '[loupie] capture failed');
@@ -109,16 +110,48 @@ export default class LoupieExtension extends Extension {
             });
     }
 
-    _openCapture(path) {
-        // M3 verification: open the PNG in the system image viewer to eyeball
-        // pixels and HiDPI geometry. The GTK4 helper handoff replaces this in M5.
+    // Hand the capture to loupe-preview. Argv carries the PNG (device-resolution
+    // pixels), the source scale factor, and the region's logical size — the last
+    // two are load-bearing for the helper's logical/CSS-pixel rulers (M7, plan
+    // §4.9). Launched through the shell's app launch context so the window lands
+    // on the shell's own display; a bare Gio.Subprocess would inherit the host
+    // display and, in a nested dev session, open on the real desktop instead.
+    _launchHelper(path, region) {
         try {
-            const uri = Gio.File.new_for_path(path).get_uri();
-            const ctx = global.create_app_launch_context(0, -1);
-            Gio.AppInfo.launch_default_for_uri(uri, ctx);
+            const cmd =
+                `${GLib.shell_quote(this._resolveHelper())} ` +
+                `${GLib.shell_quote(path)} ` +
+                `--scale ${region.scale} ` +
+                `--logical-size ${Math.round(region.width)}x${Math.round(region.height)}`;
+            const appInfo = Gio.AppInfo.create_from_commandline(
+                cmd, 'Loupie Preview', Gio.AppInfoCreateFlags.NONE);
+            appInfo.launch([], global.create_app_launch_context(0, -1));
         } catch (e) {
-            logError(e, '[loupie] failed to open capture');
+            logError(e, '[loupie] failed to launch helper');
+            Main.notifyError('Loupie', `Couldn't open the preview: ${e.message}`);
         }
+    }
+
+    // Locate the loupe-preview executable. In a dev install the extension dir is
+    // a symlink into the repo, so the helper is the repo's helper/loupe-preview
+    // — resolve it via the symlink target. Otherwise fall back to a PATH lookup
+    // (release: loupe-preview installed on PATH — plan open item #5).
+    _resolveHelper() {
+        try {
+            const info = Gio.File.new_for_path(this.path).query_info(
+                'standard::symlink-target',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            const target = info.get_symlink_target();
+            if (target) {
+                const helper = Gio.File.new_for_path(target)
+                    .get_parent().get_child('helper').get_child('loupe-preview');
+                if (helper.query_exists(null))
+                    return helper.get_path();
+            }
+        } catch {
+            // Not a symlink, or path resolution failed — use PATH.
+        }
+        return 'loupe-preview';
     }
 
     _onSelectionCancelled() {

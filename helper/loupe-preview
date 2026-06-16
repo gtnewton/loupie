@@ -220,6 +220,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("image", type=Path, help="PNG file to inspect")
     parser.add_argument("--scale", type=float, default=1.0,
                         help="source monitor scale factor (reserved for M7)")
+    parser.add_argument("--logical-size", default=None, metavar="WxH",
+                        help="logical size of the source region (reserved for M7)")
     args = parser.parse_args(argv[1:])
 
     if not args.image.is_file():
