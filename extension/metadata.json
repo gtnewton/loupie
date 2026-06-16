@@ -1,0 +1,8 @@
+{
+  "uuid": "loupie@hcmc.uvic.ca",
+  "name": "Loupie",
+  "description": "Select a screen region, capture it at native resolution, and inspect it in a preview app with zoom, pixel grid, rulers, and measurement.",
+  "shell-version": ["46", "47", "48", "49", "50"],
+  "settings-schema": "org.gnome.shell.extensions.loupie",
+  "url": ""
+}

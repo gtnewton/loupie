@@ -1,0 +1,19 @@
+/* Loupie stylesheet.
+ *
+ * The panel indicator uses the stock system-status-icon class. The selection
+ * overlay's geometry is all actor allocation (selection.js); CSS only carries
+ * the dim opacity and the selection-border look. Stays small by design. */
+
+/* The four panels framing the selection. The selected region is left
+ * undimmed, so this opacity is what the rest of the monitor fades to. */
+.loupie-dim {
+    background-color: rgba(0, 0, 0, 0.45);
+}
+
+/* The selection rectangle. Border is drawn inside the actor allocation, so the
+ * undimmed region matches the committed geometry. The faint fill keeps a thin
+ * selection visible over busy content. */
+.loupie-selection {
+    border: 2px solid rgb(255, 255, 255);
+    background-color: rgba(255, 255, 255, 0.07);
+}

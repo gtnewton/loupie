@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.loupie"
+          path="/org/gnome/shell/extensions/loupie/">
+    <key name="toggle-loupie" type="as">
+      <default><![CDATA[['<Super><Shift>l']]]></default>
+      <summary>Start a loupie selection</summary>
+      <description>
+        Keybinding to open the region-selection overlay. Stored in the
+        extension's own schema so it is removed cleanly on disable; the
+        extension never writes to the desktop or media-keys schemas.
+      </description>
+    </key>
+  </schema>
+</schemalist>
