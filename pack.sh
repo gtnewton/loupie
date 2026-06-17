@@ -5,7 +5,7 @@
 # (re)install does not take effect until the next login.
 set -euo pipefail
 
-UUID="loupie@hcmc.uvic.ca"
+UUID="loupie@gtnewton.github.io"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$SCRIPT_DIR/extension"
 HELPER="$SCRIPT_DIR/helper"

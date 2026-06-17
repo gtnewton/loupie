@@ -1,7 +1,7 @@
 // Loupie — extension preferences (GNOME 46+, ESM).
 //
 // Opened via GNOME Settings → Extensions → Loupie → Settings, or:
-//   gnome-extensions prefs loupie@hcmc.uvic.ca
+//   gnome-extensions prefs loupie@gtnewton.github.io
 //
 // Two settings are exposed:
 //   • The keybinding (display-only — edit via GNOME Settings → Keyboard).

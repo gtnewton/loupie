@@ -55,7 +55,7 @@ Build a distributable zip and (optionally) install it with the bundled script:
 ```
 
 This compiles the GSettings schema, bundles the extension and the
-`loupe-preview` helper into `loupie@hcmc.uvic.ca.shell-extension.zip`, and offers
+`loupe-preview` helper into `loupie@gtnewton.github.io.shell-extension.zip`, and offers
 to install it via `gnome-extensions install`.
 
 > **Wayland note:** GNOME Shell cannot reload extensions without restarting the
@@ -74,7 +74,7 @@ to install it via `gnome-extensions install`.
 Open via *GNOME Settings → Extensions → Loupie → Settings*, or:
 
 ```sh
-gnome-extensions prefs loupie@hcmc.uvic.ca
+gnome-extensions prefs loupie@gtnewton.github.io
 ```
 
 - **Keyboard shortcut** — shown for reference; change it via

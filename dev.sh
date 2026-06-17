@@ -6,7 +6,7 @@
 # freely without touching your real session.
 set -euo pipefail
 
-UUID="loupie@hcmc.uvic.ca"
+UUID="loupie@gtnewton.github.io"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$SCRIPT_DIR/extension"
 DEST="$HOME/.local/share/gnome-shell/extensions/$UUID"

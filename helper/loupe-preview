@@ -33,7 +33,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 logger = logging.getLogger("loupe-preview")
 
-APP_ID = "ca.uvic.hcmc.LoupePreview"
+APP_ID = "io.github.gtnewton.LoupePreview"
 
 ZOOM_MIN = 0.1
 ZOOM_MAX = 32.0
