@@ -14,6 +14,7 @@ View popover: pixel grid, rulers, and CSS/device pixel unit.
 
 Usage:
     loupe-preview <image.png> [--scale FACTOR] [--default-unit logical|device]
+                  [--delete-on-close]
 """
 from __future__ import annotations
 
@@ -49,10 +50,12 @@ class PreviewWindow(Adw.ApplicationWindow):
     """Single-window viewer: header controls + scrollable, zoomable canvas."""
 
     def __init__(self, app: Adw.Application, image: Path, scale: float,
-                 default_unit: str = 'logical') -> None:
+                 default_unit: str = 'logical',
+                 delete_on_close: bool = False) -> None:
         super().__init__(application=app, title="Loupie")
         self._image = image
         self._scale = scale
+        self._delete_on_close = delete_on_close
         self._zoom = 1.0
         self._grid_on = True
         self._rulers_on = True
@@ -75,6 +78,14 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._add_scroll_zoom()
         self._add_measure_gesture()
         self._apply_zoom()
+
+        # Ephemeral captures from the extension live in $XDG_RUNTIME_DIR; delete
+        # the source on close so a capture of sensitive content does not linger
+        # for the rest of the session. The user keeps data only via Save/Copy,
+        # both of which work while the window is open. A PNG opened by hand from
+        # the CLI has no flag set and is never touched.
+        if self._delete_on_close:
+            self.connect("close-request", self._on_close_request)
 
     # -- layout ---------------------------------------------------------------
 
@@ -479,19 +490,28 @@ class PreviewWindow(Adw.ApplicationWindow):
     def _toast(self, message: str) -> None:
         self._toasts.add_toast(Adw.Toast.new(message))
 
+    def _on_close_request(self, _window: Gtk.Window) -> bool:
+        try:
+            self._image.unlink(missing_ok=True)
+        except OSError as err:
+            logger.warning("could not delete capture %s: %s", self._image, err)
+        return False  # don't inhibit the close
+
 
 class PreviewApp(Adw.Application):
     def __init__(self, image: Path, scale: float,
-                 default_unit: str = 'logical') -> None:
+                 default_unit: str = 'logical',
+                 delete_on_close: bool = False) -> None:
         super().__init__(application_id=APP_ID,
                          flags=Gio.ApplicationFlags.NON_UNIQUE)
         self._image = image
         self._scale = scale
         self._default_unit = default_unit
+        self._delete_on_close = delete_on_close
 
     def do_activate(self) -> None:
         PreviewWindow(self, self._image, self._scale,
-                      self._default_unit).present()
+                      self._default_unit, self._delete_on_close).present()
 
 
 def main(argv: list[str]) -> int:
@@ -503,12 +523,16 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--default-unit", choices=("logical", "device"),
                         default="logical",
                         help="initial pixel unit for rulers and measure readout")
+    parser.add_argument("--delete-on-close", action="store_true",
+                        help="delete the source PNG when the window closes; "
+                             "for ephemeral captures from the extension")
     args = parser.parse_args(argv[1:])
 
     if not args.image.is_file():
         parser.error(f"not a file: {args.image}")
 
-    app = PreviewApp(args.image, args.scale, args.default_unit)
+    app = PreviewApp(args.image, args.scale, args.default_unit,
+                     args.delete_on_close)
     return app.run([])
 
 

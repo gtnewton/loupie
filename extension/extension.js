@@ -120,11 +120,15 @@ export default class LoupieExtension extends Extension {
         try {
             // Settings may be gone if the extension was disabled mid-capture.
             const unit = this._settings?.get_string('default-unit') ?? 'logical';
+            // --delete-on-close: this PNG is a throwaway capture in the runtime
+            // dir; the helper unlinks it when its window closes so it does not
+            // linger for the rest of the session.
             const cmd =
                 `${GLib.shell_quote(this._resolveHelper())} ` +
                 `${GLib.shell_quote(path)} ` +
                 `--scale ${region.scale} ` +
-                `--default-unit ${unit}`;
+                `--default-unit ${unit} ` +
+                `--delete-on-close`;
             const appInfo = Gio.AppInfo.create_from_commandline(
                 cmd, 'Loupie Preview', Gio.AppInfoCreateFlags.NONE);
             appInfo.launch([], global.create_app_launch_context(0, -1));
