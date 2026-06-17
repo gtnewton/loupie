@@ -51,7 +51,7 @@ sudo dnf install python3-gobject gtk4 libadwaita
 Build a distributable zip and (optionally) install it with the bundled script:
 
 ```sh
-./pack.sh
+./dev.sh pack
 ```
 
 This compiles the GSettings schema, bundles the extension and the
@@ -110,6 +110,7 @@ GNOME Shell so you can restart freely without touching your real session.
 ./dev.sh status     # show install/enable state
 ./dev.sh schemas    # recompile the GSettings schema after editing gschema.xml
 ./dev.sh uninstall  # disable and remove the symlink
+./dev.sh pack       # build the distributable zip, optionally install it
 ```
 
 ## Architecture

@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
-# dev.sh — install and test the Loupie GNOME Shell extension during development.
+# dev.sh — develop, test, and package the Loupie GNOME Shell extension.
 #
-# On Wayland you cannot reload the Shell with Alt+F2 'r'. The 'nested' command
-# launches a throwaway gnome-shell in its own window so you can restart it
-# freely without touching your real session.
+# On Wayland you cannot reload the Shell with Alt+F2 'r', so the 'nested' command
+# runs a throwaway gnome-shell in its own window that you can restart freely
+# without touching your real session. Any real (re)install — the dev symlink or a
+# packed zip — only takes effect on next login.
 set -euo pipefail
 
 UUID="loupie@gtnewton.github.io"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$SCRIPT_DIR/extension"
+HELPER="$SCRIPT_DIR/helper"
 DEST="$HOME/.local/share/gnome-shell/extensions/$UUID"
+ZIP="$SCRIPT_DIR/${UUID}.shell-extension.zip"
 NESTED_RES="${LOUPE_NESTED_RES:-1600x900}"
 
-log() { printf '\033[1;34m[dev]\033[0m %s\n' "$*"; }
-err() { printf '\033[1;31m[dev]\033[0m %s\n' "$*" >&2; }
+log()  { printf '\033[1;34m[loupie]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[loupie]\033[0m WARNING: %s\n' "$*" >&2; }
+err()  { printf '\033[1;31m[loupie]\033[0m %s\n' "$*" >&2; }
 
 require() {
     command -v "$1" >/dev/null 2>&1 || { err "missing required command: $1"; exit 1; }
@@ -23,15 +27,19 @@ usage() {
     cat <<EOF
 Usage: ${0##*/} <command>
 
-Commands:
+Development:
   install     Symlink the source into the extensions dir, compile schemas,
               and enable the extension in your dconf.
   schemas     Recompile the GSettings schema (run after editing the gschema.xml).
   nested      Launch a nested Wayland gnome-shell with the extension loaded.
               Close its window to exit. This is the iteration loop.
-  logs        Follow gnome-shell logs, filtered to Loupe output.
+  logs        Follow gnome-shell logs, filtered to Loupie output.
   status      Show whether the extension is installed and enabled.
   uninstall   Disable the extension and remove the symlink.
+
+Packaging:
+  pack        Build the distributable ${UUID}.shell-extension.zip,
+              then optionally install it as a clean (non-symlink) copy.
 
 Environment:
   LOUPE_NESTED_RES   Nested window size (default ${NESTED_RES}; honoured by
@@ -102,7 +110,7 @@ cmd_nested() {
 cmd_logs() {
     require journalctl
     log "following gnome-shell logs, filtered to 'loupe' (Ctrl-C to stop)"
-    # Both the extension's console.log('[loupe] ...') and any stack traces
+    # Both the extension's console.log('[loupie] ...') and any stack traces
     # mentioning the uuid show up here.
     journalctl -f -o cat /usr/bin/gnome-shell | grep --line-buffered -i loupe || true
 }
@@ -132,6 +140,68 @@ cmd_uninstall() {
     fi
 }
 
+# Build the distributable zip in the canonical GNOME layout (extension sources at
+# the root, the helper binary alongside them), then optionally install it as a
+# real directory — decoupled from the repo, unlike the 'install' symlink.
+cmd_pack() {
+    require glib-compile-schemas
+    require zip
+
+    glib-compile-schemas "$SRC/schemas/"
+    log "compiled GSettings schema"
+
+    rm -f "$ZIP"
+    # Zip from inside SRC so paths are relative to the zip root.
+    ( cd "$SRC" && zip -r "$ZIP" \
+        metadata.json \
+        extension.js \
+        selection.js \
+        capture.js \
+        prefs.js \
+        stylesheet.css \
+        icons/ \
+        schemas/ )
+    # Helper binary goes at the zip root (not under helper/).
+    zip -j "$ZIP" "$HELPER/loupe-preview"
+    log "wrote $ZIP ($(du -h "$ZIP" | cut -f1))"
+
+    printf '\n'
+    local ans
+    if [ -e "$DEST" ] || [ -L "$DEST" ]; then
+        read -r -p "Re-install ${UUID} (replacing existing)? [y/N] " ans
+    else
+        read -r -p "Install ${UUID}? [y/N] " ans
+    fi
+
+    case "$ans" in
+        [Yy]*)
+            # gnome-extensions install refuses to overwrite a symlink (left by
+            # 'install'). Remove it first so the install creates a real directory.
+            if [ -L "$DEST" ]; then
+                warn "removing dev symlink at $DEST"
+                rm -f "$DEST"
+            fi
+            if command -v gnome-extensions >/dev/null 2>&1; then
+                gnome-extensions install --force "$ZIP"
+                log "installed via gnome-extensions"
+            else
+                require unzip
+                mkdir -p "$DEST"
+                unzip -o "$ZIP" -d "$DEST"
+                log "extracted to $DEST"
+            fi
+            printf '\n'
+            warn "Under Wayland, GNOME Shell cannot reload extensions without"
+            warn "restarting the session. Log out and back in for the new version."
+            log "done."
+            ;;
+        *)
+            printf '\n'
+            log "Skipped installation. Zip is at: $ZIP"
+            ;;
+    esac
+}
+
 main() {
     case "${1:-}" in
         install)        cmd_install ;;
@@ -140,6 +210,7 @@ main() {
         logs)           cmd_logs ;;
         status)         cmd_status ;;
         uninstall)      cmd_uninstall ;;
+        pack)           cmd_pack ;;
         ""|-h|--help|help) usage ;;
         *) err "unknown command: ${1}"; usage; exit 1 ;;
     esac
