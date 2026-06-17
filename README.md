@@ -61,6 +61,20 @@ to install it via `gnome-extensions install`.
 > **Wayland note:** GNOME Shell cannot reload extensions without restarting the
 > session. After installing, **log out and back in** for the new version to load.
 
+## Uninstall
+
+```sh
+gnome-extensions uninstall loupie@gtnewton.github.io
+```
+
+This removes the extension's files (JS, helper, and its bundled schema). GNOME
+does not reset an extension's own settings on uninstall, so if you changed the
+keybinding or default unit those values linger in dconf. To wipe them too:
+
+```sh
+dconf reset -f /org/gnome/shell/extensions/loupie/
+```
+
 ## Usage
 
 - Click the loupe icon in the top panel, **or** press the keybinding
