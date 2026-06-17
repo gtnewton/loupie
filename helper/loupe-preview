@@ -13,7 +13,7 @@ Header: zoom controls | measure toggle | View popover | Save | Copy.
 View popover: pixel grid, rulers, and CSS/device pixel unit.
 
 Usage:
-    loupe-preview <image.png> [--scale FACTOR] [--logical-size WxH]
+    loupe-preview <image.png> [--scale FACTOR] [--default-unit logical|device]
 """
 from __future__ import annotations
 
@@ -500,8 +500,6 @@ def main(argv: list[str]) -> int:
     parser.add_argument("image", type=Path, help="PNG file to inspect")
     parser.add_argument("--scale", type=float, default=1.0,
                         help="source monitor scale factor")
-    parser.add_argument("--logical-size", default=None, metavar="WxH",
-                        help="logical size of the source region")
     parser.add_argument("--default-unit", choices=("logical", "device"),
                         default="logical",
                         help="initial pixel unit for rulers and measure readout")

@@ -111,19 +111,19 @@ export default class LoupieExtension extends Extension {
     }
 
     // Hand the capture to loupe-preview. Argv carries the PNG (device-resolution
-    // pixels), the source scale factor, and the region's logical size — the last
-    // two are load-bearing for the helper's logical/CSS-pixel rulers (M7, plan
-    // §4.9). Launched through the shell's app launch context so the window lands
-    // on the shell's own display; a bare Gio.Subprocess would inherit the host
-    // display and, in a nested dev session, open on the real desktop instead.
+    // pixels) and the source scale factor — the latter is load-bearing for the
+    // helper's logical/CSS-pixel rulers (M7, plan §4.9). Launched through the
+    // shell's app launch context so the window lands on the shell's own display;
+    // a bare Gio.Subprocess would inherit the host display and, in a nested dev
+    // session, open on the real desktop instead.
     _launchHelper(path, region) {
         try {
-            const unit = this._settings.get_string('default-unit');
+            // Settings may be gone if the extension was disabled mid-capture.
+            const unit = this._settings?.get_string('default-unit') ?? 'logical';
             const cmd =
                 `${GLib.shell_quote(this._resolveHelper())} ` +
                 `${GLib.shell_quote(path)} ` +
                 `--scale ${region.scale} ` +
-                `--logical-size ${Math.round(region.width)}x${Math.round(region.height)} ` +
                 `--default-unit ${unit}`;
             const appInfo = Gio.AppInfo.create_from_commandline(
                 cmd, 'Loupie Preview', Gio.AppInfoCreateFlags.NONE);

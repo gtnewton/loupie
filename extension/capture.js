@@ -32,8 +32,8 @@ export async function captureRegion({x, y, width, height}) {
         GLib.get_user_runtime_dir(),
         `loupie-${timestamp()}.png`,
     ]);
-    const stream = Gio.File.new_for_path(path)
-        .replace(null, false, Gio.FileCreateFlags.NONE, null);
+    const file = Gio.File.new_for_path(path);
+    const stream = file.replace(null, false, Gio.FileCreateFlags.NONE, null);
 
     const shooter = new Shell.Screenshot();
     try {
@@ -54,6 +54,14 @@ export async function captureRegion({x, y, width, height}) {
                 });
         });
         return {path, area};
+    } catch (e) {
+        // Don't leave a partial/empty PNG behind on a failed grab.
+        try {
+            file.delete(null);
+        } catch {
+            // Best effort — the runtime dir is cleared on logout anyway.
+        }
+        throw e;
     } finally {
         stream.close(null);
     }
