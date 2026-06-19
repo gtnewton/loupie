@@ -44,6 +44,7 @@ GRID_THRESHOLD = 8.0
 RULER_SIZE = 24
 TICK_INTERVALS = (1, 5, 10, 50, 100, 200, 500, 1000)
 MIN_LABEL_SPACING = 50
+GRID_OPACITY = 0.4        # 0.0–1.0; higher = more contrast, lower = subtler
 
 
 class PreviewWindow(Adw.ApplicationWindow):
@@ -215,6 +216,12 @@ class PreviewWindow(Adw.ApplicationWindow):
         ctrl.connect("scroll", self._on_scroll)
         self._scroller.add_controller(ctrl)
 
+        self._zoom_at_pinch_start = 1.0
+        pinch = Gtk.GestureZoom.new()
+        pinch.connect("begin", self._on_pinch_begin)
+        pinch.connect("scale-changed", self._on_pinch_scale)
+        self._scroller.add_controller(pinch)
+
     def _add_measure_gesture(self) -> None:
         self._measure_gesture = Gtk.GestureDrag.new()
         self._measure_gesture.set_button(1)
@@ -245,7 +252,8 @@ class PreviewWindow(Adw.ApplicationWindow):
 
     def _draw_grid(self, cr: cairo.Context) -> None:
         cr.set_line_width(1.0 / self._zoom)
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.35)
+        cr.set_operator(cairo.Operator.DIFFERENCE)
+        cr.set_source_rgba(1.0, 1.0, 1.0, GRID_OPACITY)
         for x in range(1, self._src_w):
             cr.move_to(x, 0)
             cr.line_to(x, self._src_h)
@@ -283,6 +291,8 @@ class PreviewWindow(Adw.ApplicationWindow):
     def _draw_x_ruler(self, _area: Gtk.DrawingArea, cr: cairo.Context,
                       width: int, height: int, _data: object) -> None:
         scroll_x = self._scroller.get_hadjustment().get_value()
+        canvas_w = self._src_w * self._zoom
+        offset_x = max(0.0, (self._scroller.get_allocated_width() - canvas_w) / 2)
         interval = self._tick_interval()
 
         cr.set_source_rgb(0.93, 0.93, 0.93)
@@ -300,7 +310,7 @@ class PreviewWindow(Adw.ApplicationWindow):
 
         ticks: list[tuple[float, float, float, float]] = []
         for px in range(0, self._src_w + 1, interval):
-            vx = px * self._zoom - scroll_x
+            vx = offset_x + px * self._zoom - scroll_x
             if vx < -20 or vx > width + 20:
                 continue
             ticks.append((vx, height - 1, vx, height - 9))
@@ -319,6 +329,8 @@ class PreviewWindow(Adw.ApplicationWindow):
     def _draw_y_ruler(self, _area: Gtk.DrawingArea, cr: cairo.Context,
                       width: int, height: int, _data: object) -> None:
         scroll_y = self._scroller.get_vadjustment().get_value()
+        canvas_h = self._src_h * self._zoom
+        offset_y = max(0.0, (self._scroller.get_allocated_height() - canvas_h) / 2)
         interval = self._tick_interval()
 
         cr.set_source_rgb(0.93, 0.93, 0.93)
@@ -336,7 +348,7 @@ class PreviewWindow(Adw.ApplicationWindow):
 
         ticks: list[tuple[float, float, float, float]] = []
         for py in range(0, self._src_h + 1, interval):
-            vy = py * self._zoom - scroll_y
+            vy = offset_y + py * self._zoom - scroll_y
             if vy < -20 or vy > height + 20:
                 continue
             ticks.append((width - 1, vy, width - 9, vy))
@@ -362,6 +374,13 @@ class PreviewWindow(Adw.ApplicationWindow):
         # full ZOOM_STEP, preventing runaway zoom.
         self._zoom_by(ZOOM_STEP ** -max(-1.0, min(1.0, dy)))
         return Gdk.EVENT_STOP
+
+    def _on_pinch_begin(self, _gesture: Gtk.GestureZoom,
+                        _sequence: Gdk.EventSequence) -> None:
+        self._zoom_at_pinch_start = self._zoom
+
+    def _on_pinch_scale(self, _gesture: Gtk.GestureZoom, scale: float) -> None:
+        self._set_zoom(self._zoom_at_pinch_start * scale)
 
     def _zoom_by(self, factor: float) -> None:
         self._set_zoom(self._zoom * factor)
