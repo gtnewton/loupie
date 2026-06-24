@@ -42,8 +42,11 @@ class SelectionOverlay extends St.Widget {
         // geometry below is in this monitor's local coordinate space; the
         // committed region is converted back to stage coordinates.
         this._monitor = this._monitorAtPointer();
-        this.set_position(this._monitor.x, this._monitor.y);
-        this.set_size(this._monitor.width, this._monitor.height);
+        // Cover the full stage so the crosshair cursor applies on all monitors.
+        // Selection is still constrained to this._monitor; only the reactive
+        // surface and cursor treatment extend to the full stage.
+        this.set_position(0, 0);
+        this.set_size(global.stage.width, global.stage.height);
 
         // Four dim panels framing the selection give the "hole" effect (the
         // selected region stays at full brightness) without custom clip drawing.
@@ -151,23 +154,26 @@ class SelectionOverlay extends St.Widget {
     }
 
     // Lay out the four dim panels around the selection and the selection border.
-    // x/y/w/h are monitor-local; sizes are clamped non-negative against rounding.
+    // x/y/w/h are monitor-local; panels are in stage coordinates so the dim
+    // covers all monitors, keeping the hole only over the selected region.
     _updateVisuals(x, y, w, h) {
-        const W = this._monitor.width;
-        const H = this._monitor.height;
+        const sx = x + this._monitor.x;
+        const sy = y + this._monitor.y;
+        const W = global.stage.width;
+        const H = global.stage.height;
         const clamp = (v) => Math.max(0, v);
 
         this._dim[0].set_position(0, 0);            // top
-        this._dim[0].set_size(W, clamp(y));
-        this._dim[1].set_position(0, y + h);        // bottom
-        this._dim[1].set_size(W, clamp(H - (y + h)));
-        this._dim[2].set_position(0, y);            // left
-        this._dim[2].set_size(clamp(x), clamp(h));
-        this._dim[3].set_position(x + w, y);        // right
-        this._dim[3].set_size(clamp(W - (x + w)), clamp(h));
+        this._dim[0].set_size(W, clamp(sy));
+        this._dim[1].set_position(0, sy + h);       // bottom
+        this._dim[1].set_size(W, clamp(H - (sy + h)));
+        this._dim[2].set_position(0, sy);           // left
+        this._dim[2].set_size(clamp(sx), clamp(h));
+        this._dim[3].set_position(sx + w, sy);      // right
+        this._dim[3].set_size(clamp(W - (sx + w)), clamp(h));
 
         if (w > 0 && h > 0) {
-            this._border.set_position(x, y);
+            this._border.set_position(sx, sy);
             this._border.set_size(w, h);
             this._border.show();
         } else {

@@ -70,6 +70,8 @@ export default class LoupieExtension extends Extension {
         // Remove the keybinding before dropping the settings it references.
         Main.wm.removeKeybinding(TOGGLE_KEY);
 
+        this._cancelPreviewWatcher();
+
         // Force-close any in-progress selection so disable never leaves the seat
         // grabbed. close() is idempotent and fires no callback.
         this._overlay?.close();
@@ -132,9 +134,51 @@ export default class LoupieExtension extends Extension {
             const appInfo = Gio.AppInfo.create_from_commandline(
                 cmd, 'Loupie Preview', Gio.AppInfoCreateFlags.NONE);
             appInfo.launch([], global.create_app_launch_context(0, -1));
+            this._waitForPreviewWindow(region);
         } catch (e) {
             logError(e, '[loupie] failed to launch helper');
             Main.notifyError('Loupie', `Couldn't open the preview: ${e.message}`);
+        }
+    }
+
+    // Center the preview on the capture monitor by intercepting window-created.
+    // GTK4/Wayland apps can't self-position; we do it compositor-side via
+    // Meta.Window.move_frame(), which is safe to call before first-frame.
+    _waitForPreviewWindow(region) {
+        this._cancelPreviewWatcher();
+
+        const monitor = Main.layoutManager.monitors[region.monitorIndex];
+        if (!monitor)
+            return;
+
+        const winW = 900, winH = 700;
+        const tx = monitor.x + Math.max(0, Math.round((monitor.width  - winW) / 2));
+        const ty = monitor.y + Math.max(0, Math.round((monitor.height - winH) / 2));
+
+        this._previewWatcherId = global.display.connect(
+            'window-created', (_display, window) => {
+                if (window.get_gtk_application_id() !==
+                        'io.github.gtnewton.LoupePreview')
+                    return;
+                this._cancelPreviewWatcher();
+                window.move_frame(false, tx, ty);
+            });
+
+        this._previewWatcherTimeout = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, 5000, () => {
+                this._cancelPreviewWatcher();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _cancelPreviewWatcher() {
+        if (this._previewWatcherId) {
+            global.display.disconnect(this._previewWatcherId);
+            this._previewWatcherId = null;
+        }
+        if (this._previewWatcherTimeout) {
+            GLib.source_remove(this._previewWatcherTimeout);
+            this._previewWatcherTimeout = null;
         }
     }
 
