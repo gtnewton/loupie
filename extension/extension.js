@@ -30,8 +30,6 @@ class LoupieIndicator extends PanelMenu.Button {
         super._init(0.0, 'Loupie', true);
         this._onActivate = onActivate;
 
-        // The icon name ends in "-symbolic", so St recolours it to the panel
-        // foreground (works on light and dark themes) despite the flat fills.
         this.add_child(new St.Icon({
             gicon,
             style_class: 'system-status-icon',
@@ -53,8 +51,7 @@ export default class LoupieExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
 
-        const gicon = Gio.icon_new_for_string(
-            `${this.path}/icons/loupie-symbolic.svg`);
+        const gicon = new Gio.ThemedIcon({name: 'zoom-fit-best-symbolic'});
         this._indicator = new LoupieIndicator(() => this._activate(), gicon);
         Main.panel.addToStatusArea(this.uuid, this._indicator);
 
