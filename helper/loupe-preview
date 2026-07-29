@@ -778,13 +778,30 @@ class PreviewWindow(Adw.ApplicationWindow):
         dialog = Gtk.FileDialog()
         dialog.set_title("Save a copy")
         dialog.set_initial_name(self._default_name())
-        folder = self._config.save_dir()
-        # Only point at the folder if it exists; a Gtk.FileDialog handed a
-        # missing initial_folder falls back to the last-used one anyway, but
-        # naming a directory we haven't created reads as a promise we didn't keep.
-        if folder.is_dir():
+        folder = self._dialog_folder()
+        if folder is not None:
             dialog.set_initial_folder(Gio.File.new_for_path(str(folder)))
         dialog.save(self, None, self._on_save_chosen)
+
+    def _dialog_folder(self) -> Path | None:
+        """The folder to open the Save dialog in, created if need be.
+
+        Gtk.FileDialog ignores a non-existent initial folder and silently falls
+        back to its own last-used one, so the save folder has to exist by the
+        time the dialog opens — otherwise the very first save, the one that
+        establishes the folder, lands somewhere else entirely and then gets
+        recorded as the preference. Opening a Save dialog is explicit intent to
+        write, so creating it here does not break the rule that merely opening a
+        capture never touches the disk. Returns None if it can't be created, in
+        which case the dialog picks its own folder rather than failing.
+        """
+        folder = self._config.save_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            logger.warning("could not create %s: %s", folder, err)
+            return None
+        return folder
 
     def _on_save_chosen(self, dialog: Gtk.FileDialog,
                         result: Gio.AsyncResult) -> None:
