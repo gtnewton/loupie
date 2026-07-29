@@ -181,9 +181,10 @@ Two cooperating pieces:
   on any PNG from the command line.
 
 The only state they share is GSettings. The extension passes per-capture facts
-(path, scale, default unit) on the command line, while the two preferences the
-helper *writes* — save folder and chosen app — go into the extension's schema so
-the prefs window can show and reset them. Because that schema ships inside the
+(path, scale, default unit) on the command line. Two further keys live in the
+extension's schema so the prefs window can show and reset them: the helper
+*reads* the save folder (written only from prefs) and *writes* the chosen
+Open in… app, the one preference it is allowed to set. Because that schema ships inside the
 extension rather than being installed system-wide, the helper loads it from the
 compiled schema directory next to itself: `schemas/` in a packed install,
 `../extension/schemas` in the source tree. If neither is found — a checkout that

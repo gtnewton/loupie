@@ -118,8 +118,9 @@ class Config:
         base = Path(pictures) if pictures else Path.home() / "Pictures"
         return base / DEFAULT_SAVE_SUBDIR
 
-    def set_save_dir(self, path: Path) -> None:
-        self.set("save-directory", str(path))
+    # Deliberately no set_save_dir(): the save folder is written only from the
+    # extension's prefs window. Nothing the user does in the helper — including
+    # a Save As… somewhere else — may repoint where Ctrl+S writes.
 
     def open_with(self) -> Gio.AppInfo | None:
         """The remembered Open in… app, or None if unset or since uninstalled."""
