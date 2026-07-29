@@ -26,8 +26,10 @@ that can switch between device pixels and CSS/logical pixels.
   - Click-drag **measure mode**: width × height readout in a toast.
   - **Eyedropper**: click a pixel to copy its hex value.
   - Save a copy (no re-encode) and copy the image to the clipboard.
-  - **Quick save** to a default folder, and **Open in…** the app of your choice
-    (remembered per-Loupie, without touching your system default for PNGs).
+  - **One-key save** into a folder you set (no dialog, path in the toast), with
+    Save As… a keystroke away.
+  - **Open in…** the app of your choice, remembered per-Loupie without touching
+    your system default for PNGs.
   - Keyboard shortcuts throughout — <kbd>Ctrl</kbd>+<kbd>?</kbd> lists them.
 
 ## Requirements
@@ -94,8 +96,8 @@ In the preview window (<kbd>Ctrl</kbd>+<kbd>?</kbd> shows this list):
 
 | Shortcut | Action |
 | --- | --- |
-| <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save a copy… (dialog opens in the save folder) |
-| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | Quick save into the save folder |
+| <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save into the save folder, no dialog |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | Save As… (dialog) |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy the image to the clipboard |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Open in the chosen app (asks the first time) |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> | Open with another app… |
@@ -110,10 +112,17 @@ In the preview window (<kbd>Ctrl</kbd>+<kbd>?</kbd> shows this list):
 Captures live in `$XDG_RUNTIME_DIR` and are deleted when the preview window
 closes, so anything you want to keep has to be saved, copied, or opened.
 
-**Quick save** writes into `~/Pictures/Loupie` (created on first save), named
-`loupe-YYYY-MM-DD-HHMMSS.png`. Saving elsewhere through the dialog moves the
-folder — it follows wherever you last saved, and both the dialog and Quick save
-use it from then on. Reset it in the preferences window.
+<kbd>Ctrl</kbd>+<kbd>S</kbd> writes straight into `~/Pictures/Loupie` (created on
+first save) as `loupe-YYYY-MM-DD-HHMMSS.png`, and toasts the full path with a
+**Show** button — no dialog, since the common case is keep-and-move-on and
+<kbd>Ctrl</kbd>+<kbd>C</kbd> already covers "I don't want a file". Names are
+timestamped and never overwrite; a same-second repeat gets a `-2` suffix.
+
+<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> is Save As… for deliberate
+placement. It opens in the save folder if that exists, but **saving elsewhere
+does not change the save folder** — that's a preference, changed only in the
+prefs window, so one off-to-the-side save can't quietly repoint where
+<kbd>Ctrl</kbd>+<kbd>S</kbd> writes.
 
 **Open in…** hands the capture to another app. Because the original is
 ephemeral, the image is first written to the save folder and the app is given
@@ -135,8 +144,8 @@ gnome-extensions prefs loupie@gtnewton.github.io
 - **Default pixel unit** — whether the helper's rulers and measure readout start
   in CSS/logical pixels or raw device pixels. Toggleable per-session from the
   preview's View popover.
-- **Save folder** — where Quick save writes and the Save dialog opens. Normally
-  set by saving somewhere; the reset button restores `~/Pictures/Loupie`.
+- **Save folder** — where <kbd>Ctrl</kbd>+<kbd>S</kbd> writes. Set only here;
+  the reset button restores `~/Pictures/Loupie`.
 - **Open images in** — the app **Open in…** uses. Set by choosing an app in the
   preview; the clear button makes Loupie ask again.
 

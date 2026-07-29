@@ -76,9 +76,10 @@ export default class LoupiePreferences extends ExtensionPreferences {
         defaultsGroup.add(unitRow);
 
         // -- Images -----------------------------------------------------------
-        // Both keys are normally set from the helper itself (saving somewhere
-        // new, or picking an app). They are surfaced here so the choices are
-        // discoverable and, more importantly, undoable.
+        // The save folder is only ever set here — no save action rewrites it,
+        // so a one-off Save As… elsewhere cannot repoint where Ctrl+S writes.
+        // The app is set by choosing one in the helper; it is surfaced here so
+        // that choice is discoverable and, more importantly, undoable.
         const imagesGroup = new Adw.PreferencesGroup({
             title: 'Images',
             description: 'Where captures are saved, and what opens them',
@@ -86,6 +87,7 @@ export default class LoupiePreferences extends ExtensionPreferences {
         page.add(imagesGroup);
 
         const folderRow = new Adw.ActionRow({title: 'Save folder'});
+        folderRow.set_subtitle_lines(2);
         const syncFolder = () => {
             const configured = settings.get_string('save-directory');
             folderRow.subtitle = configured

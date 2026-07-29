@@ -9,7 +9,7 @@ Opens a PNG captured by the Loupie GNOME Shell extension. Features:
   - Device-vs-logical/CSS-pixel toggle for rulers and measure (M7)
   - Click-drag measure mode: width × height readout via toast (M7)
   - Eyedropper: click a pixel to read its colour; hex copied to clipboard
-  - Quick save to a default folder, and Open in… a remembered app (M9)
+  - Ctrl+S saves to a set folder; Open in… hands the image to a chosen app (M9)
   - Keyboard shortcuts throughout; Ctrl+? lists them
 
 Header: zoom controls | measure toggle | eyedropper | View popover |
@@ -102,11 +102,13 @@ class Config:
             self._fallback[key] = value
 
     def save_dir(self) -> Path:
-        """Folder for Quick save, and the Save dialog's starting point.
+        """Where Ctrl+S writes, and where Save As… opens if it exists.
 
         An unset key means the default: the XDG Pictures dir plus a Loupie
         subfolder. Neither is created here — the caller creates it only when
         the user actually saves, so merely opening a capture never writes.
+        This is a preference, changed in the extension's prefs window; no
+        save action rewrites it behind the user's back.
         """
         configured = self.get("save-directory")
         if configured:
@@ -273,9 +275,16 @@ class PreviewWindow(Adw.ApplicationWindow):
         view_btn.set_popover(self._build_view_popover())
         header.pack_start(view_btn)
 
-        save = Gtk.Button.new_from_icon_name("document-save-symbolic")
-        save.set_tooltip_text("Save a copy… (Ctrl+S)")
-        save.set_action_name("win.save-as")
+        # Primary click saves straight to the save folder; the dialog is the
+        # deliberate path, one level down. Matches the Ctrl+S / Ctrl+Shift+S
+        # convention rather than making every save cost a dialog.
+        save = Adw.SplitButton()
+        save.set_icon_name("document-save-symbolic")
+        save.set_tooltip_text("Save to the Loupie folder (Ctrl+S)")
+        save.set_action_name("win.save")
+        save_menu = Gio.Menu()
+        save_menu.append("Save As…", "win.save-as")
+        save.set_menu_model(save_menu)
         header.pack_end(save)
 
         copy_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
@@ -388,8 +397,8 @@ class PreviewWindow(Adw.ApplicationWindow):
     # the window has no text entry, so nothing else can claim a keystroke.
     def _action_table(self) -> tuple[tuple[str, object, list[str]], ...]:
         return (
-            ("save-as",           lambda: self._save(),               ["<Ctrl>s"]),
-            ("quick-save",        lambda: self._quick_save(),         ["<Ctrl><Shift>s"]),
+            ("save",              lambda: self._save_to_folder(),         ["<Ctrl>s"]),
+            ("save-as",           lambda: self._save(),               ["<Ctrl><Shift>s"]),
             ("copy",              lambda: self._copy(),               ["<Ctrl>c"]),
             ("open-with",         lambda: self._open_with(),          ["<Ctrl>o"]),
             ("open-with-chooser", lambda: self._choose_app(),         ["<Ctrl><Shift>o"]),
@@ -444,8 +453,8 @@ class PreviewWindow(Adw.ApplicationWindow):
         section = Gtk.ShortcutsSection(section_name="shortcuts", visible=True)
         groups = (
             ("Image", (
-                ("<Ctrl>s", "Save a copy…"),
-                ("<Ctrl><Shift>s", "Quick save to the Loupie folder"),
+                ("<Ctrl>s", "Save to the Loupie folder"),
+                ("<Ctrl><Shift>s", "Save As…"),
                 ("<Ctrl>c", "Copy image to clipboard"),
                 ("<Ctrl>o", "Open in the chosen app"),
                 ("<Ctrl><Shift>o", "Open with another app…"),
@@ -784,24 +793,15 @@ class PreviewWindow(Adw.ApplicationWindow):
         dialog.save(self, None, self._on_save_chosen)
 
     def _dialog_folder(self) -> Path | None:
-        """The folder to open the Save dialog in, created if need be.
+        """Where the Save As… dialog should open, or None to let GTK decide.
 
-        Gtk.FileDialog ignores a non-existent initial folder and silently falls
-        back to its own last-used one, so the save folder has to exist by the
-        time the dialog opens — otherwise the very first save, the one that
-        establishes the folder, lands somewhere else entirely and then gets
-        recorded as the preference. Opening a Save dialog is explicit intent to
-        write, so creating it here does not break the rule that merely opening a
-        capture never touches the disk. Returns None if it can't be created, in
-        which case the dialog picks its own folder rather than failing.
+        The folder is only offered if it already exists — no directory is
+        created just to open a dialog. Falling back to GTK's own last-used
+        folder is harmless now that the dialog no longer writes the preference:
+        wherever it lands, Ctrl+S still goes to the save folder.
         """
         folder = self._config.save_dir()
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-        except OSError as err:
-            logger.warning("could not create %s: %s", folder, err)
-            return None
-        return folder
+        return folder if folder.is_dir() else None
 
     def _on_save_chosen(self, dialog: Gtk.FileDialog,
                         result: Gio.AsyncResult) -> None:
@@ -814,13 +814,13 @@ class PreviewWindow(Adw.ApplicationWindow):
             return
         if not self._copy_to(Path(dest.get_path())):
             return
-        # Follow the user: the folder they just saved into becomes the folder
-        # the next dialog opens in and the one Quick save writes to.
-        parent = Path(dest.get_path()).parent
-        self._config.set_save_dir(parent)
+        # Deliberately does not touch save-directory. A one-off save elsewhere
+        # should not repoint where Ctrl+S writes; the save folder is a setting,
+        # changed in preferences. GTK remembers this folder for the next dialog
+        # on its own, which is all the recency anyone wants here.
         self._saved_toast(Path(dest.get_path()))
 
-    def _quick_save(self) -> None:
+    def _save_to_folder(self) -> None:
         dest = self._persist()
         if dest is not None:
             self._saved_toast(dest)
@@ -830,7 +830,7 @@ class PreviewWindow(Adw.ApplicationWindow):
 
         Returns the destination, or None if the write failed (already toasted).
         A capture already written this session is returned as-is rather than
-        copied again, so Quick save then Open in… yields one file, not two.
+        copied again, so Ctrl+S then Open in… yields one file, not two.
         """
         if self._persisted is not None and self._persisted.is_file():
             return self._persisted
@@ -871,7 +871,9 @@ class PreviewWindow(Adw.ApplicationWindow):
         return True
 
     def _saved_toast(self, dest: Path) -> None:
-        toast = Adw.Toast.new(f"Saved to {self._pretty(dest.parent)}")
+        # Full path, not just the folder: with a silent Ctrl+S the toast is the
+        # only thing telling the user where the file went and what it's called.
+        toast = Adw.Toast.new(f"Saved {self._pretty(dest)}")
         toast.set_button_label("Show")
         toast.connect("button-clicked", lambda _t: self._show_in_files(dest))
         self._toasts.add_toast(toast)
