@@ -19,12 +19,16 @@ that can switch between device pixels and CSS/logical pixels.
 - **Native-resolution capture** — the selected region is written to a PNG at
   device resolution via the Shell's own screenshot service. No cursor in frame.
 - **Preview app** (`loupe-preview`):
-  - Display-only zoom with `+`/`-`, the percentage button (resets to 1:1), and
-    `Ctrl`+scroll.
+  - Display-only zoom with <kbd>+</kbd>/<kbd>-</kbd>, the percentage button
+    (resets to 1:1), `Ctrl`+scroll, and touchpad pinch.
   - Pixel grid and nearest-neighbour rendering at zoom ≥ 8×.
   - X/Y rulers with auto-spaced ticks, scroll-synced, in device **or** CSS pixels.
   - Click-drag **measure mode**: width × height readout in a toast.
+  - **Eyedropper**: click a pixel to copy its hex value.
   - Save a copy (no re-encode) and copy the image to the clipboard.
+  - **Quick save** to a default folder, and **Open in…** the app of your choice
+    (remembered per-Loupie, without touching your system default for PNGs).
+  - Keyboard shortcuts throughout — <kbd>Ctrl</kbd>+<kbd>?</kbd> lists them.
 
 ## Requirements
 
@@ -68,8 +72,8 @@ gnome-extensions uninstall loupie@gtnewton.github.io
 ```
 
 This removes the extension's files (JS, helper, and its bundled schema). GNOME
-does not reset an extension's own settings on uninstall, so if you changed the
-keybinding or default unit those values linger in dconf. To wipe them too:
+does not reset an extension's own settings on uninstall, so the keybinding,
+default unit, save folder, and chosen app linger in dconf. To wipe them too:
 
 ```sh
 dconf reset -f /org/gnome/shell/extensions/loupie/
@@ -81,7 +85,42 @@ dconf reset -f /org/gnome/shell/extensions/loupie/
   (default <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>).
 - Drag out a region. On release, the capture opens in `loupe-preview`.
 - In the preview window, use the header controls for zoom, measure mode, the
-  **View** popover (pixel grid / rulers / CSS-vs-device unit), save, and copy.
+  eyedropper, the **View** popover (pixel grid / rulers / CSS-vs-device unit),
+  **Open in…**, save, and copy.
+
+### Keyboard shortcuts
+
+In the preview window (<kbd>Ctrl</kbd>+<kbd>?</kbd> shows this list):
+
+| Shortcut | Action |
+| --- | --- |
+| <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save a copy… (dialog opens in the save folder) |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | Quick save into the save folder |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy the image to the clipboard |
+| <kbd>Ctrl</kbd>+<kbd>O</kbd> | Open in the chosen app (asks the first time) |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> | Open with another app… |
+| <kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | Zoom in / out / reset to 1:1 (also bare <kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd>) |
+| <kbd>M</kbd> / <kbd>P</kbd> | Measure mode / colour picker |
+| <kbd>G</kbd> / <kbd>R</kbd> / <kbd>U</kbd> | Pixel grid / rulers / CSS-vs-device unit |
+| <kbd>Esc</kbd> | Leave the current mode, or close if none is active |
+| <kbd>Ctrl</kbd>+<kbd>W</kbd> | Close |
+
+### Saving and opening elsewhere
+
+Captures live in `$XDG_RUNTIME_DIR` and are deleted when the preview window
+closes, so anything you want to keep has to be saved, copied, or opened.
+
+**Quick save** writes into `~/Pictures/Loupie` (created on first save), named
+`loupe-YYYY-MM-DD-HHMMSS.png`. Saving elsewhere through the dialog moves the
+folder — it follows wherever you last saved, and both the dialog and Quick save
+use it from then on. Reset it in the preferences window.
+
+**Open in…** hands the capture to another app. Because the original is
+ephemeral, the image is first written to the save folder and the app is given
+*that* copy — so edits in GIMP land somewhere real instead of a directory
+that's wiped at logout. The first use asks which app to use and remembers the
+answer for Loupie only; your system-wide handler for PNG files is never
+touched. Change it from the button's dropdown, or clear it in preferences.
 
 ### Preferences
 
@@ -96,6 +135,10 @@ gnome-extensions prefs loupie@gtnewton.github.io
 - **Default pixel unit** — whether the helper's rulers and measure readout start
   in CSS/logical pixels or raw device pixels. Toggleable per-session from the
   preview's View popover.
+- **Save folder** — where Quick save writes and the Save dialog opens. Normally
+  set by saving somewhere; the reset button restores `~/Pictures/Loupie`.
+- **Open images in** — the app **Open in…** uses. Set by choosing an app in the
+  preview; the clear button makes Loupie ask again.
 
 ## Development
 
@@ -105,6 +148,8 @@ GNOME Shell so you can restart freely without touching your real session.
 
 ```sh
 ./dev.sh install    # symlink source, compile schemas, enable in dconf
+                    # (refuses if a packed install is already there — remove it
+                    #  first, or keep testing via 'pack')
 ./dev.sh nested     # launch a nested gnome-shell with the extension loaded
 ./dev.sh logs       # follow gnome-shell logs, filtered to Loupie output
 ./dev.sh status     # show install/enable state
@@ -123,8 +168,18 @@ Two cooperating pieces:
   `extension.js` launches the helper, passing the source scale factor so the
   helper can label logical vs device pixels.
 - **The helper** (`helper/loupe-preview`) — a standalone GTK 4 / libadwaita app
-  that does all the viewing. It has no dependency on the Shell and can be run on
-  any PNG from the command line.
+  that does all the viewing. It does not link against the Shell and can be run
+  on any PNG from the command line.
+
+The only state they share is GSettings. The extension passes per-capture facts
+(path, scale, default unit) on the command line, while the two preferences the
+helper *writes* — save folder and chosen app — go into the extension's schema so
+the prefs window can show and reset them. Because that schema ships inside the
+extension rather than being installed system-wide, the helper loads it from the
+compiled schema directory next to itself: `schemas/` in a packed install,
+`../extension/schemas` in the source tree. If neither is found — a checkout that
+was never built — settings fall back to in-memory defaults for the session, so
+running the helper by hand always works.
 
 The teardown invariant in `selection.js` matters: every exit path (commit,
 cancel, failed grab, extension disable) runs an idempotent `close()` that pops
@@ -140,6 +195,11 @@ grabbed and the session locked.
 - `shell-version` is set to `46` only — the capture path is pinned to the
   GNOME 46 `Shell.Screenshot` signature and has not been tested on later
   releases. Broaden it once verified.
+- The **Open in…** app chooser uses `Gtk.AppChooserDialog`, deprecated in GTK
+  4.10 and due for removal in GTK 5. It is used deliberately: it is the only
+  chooser that reports *which* app was picked, and the portal's replacement
+  does not, so it cannot back a remembered choice. Replacing it means building
+  a list from `Gio.AppInfo.get_all_for_type()`; only `_choose_app()` changes.
 
 ## Licence
 

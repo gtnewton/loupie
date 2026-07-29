@@ -8,8 +8,12 @@ Opens a PNG captured by the Loupie GNOME Shell extension. Features:
   - x/y rulers in source-pixel ticks, auto-spaced, scroll-synced (M7)
   - Device-vs-logical/CSS-pixel toggle for rulers and measure (M7)
   - Click-drag measure mode: width × height readout via toast (M7)
+  - Eyedropper: click a pixel to read its colour; hex copied to clipboard
+  - Quick save to a default folder, and Open in… a remembered app (M9)
+  - Keyboard shortcuts throughout; Ctrl+? lists them
 
-Header: zoom controls | measure toggle | View popover | Save | Copy.
+Header: zoom controls | measure toggle | eyedropper | View popover |
+        Open in… | Save | Copy.
 View popover: pixel grid, rulers, and CSS/device pixel unit.
 
 Usage:
@@ -46,17 +50,106 @@ TICK_INTERVALS = (1, 5, 10, 50, 100, 200, 500, 1000)
 MIN_LABEL_SPACING = 50
 GRID_OPACITY = 0.4        # 0.0–1.0; higher = more contrast, lower = subtler
 
+SCHEMA_ID = "org.gnome.shell.extensions.loupie"
+CONTENT_TYPE = "image/png"
+DEFAULT_SAVE_SUBDIR = "Loupie"
+
+
+class Config:
+    """Persisted helper preferences, backed by the extension's GSettings schema.
+
+    The schema ships inside the extension rather than being installed
+    system-wide, so it is loaded from the compiled schema directory that sits
+    next to the helper — `schemas/` for a packed install, `../extension/schemas`
+    when running from the source tree. If no compiled schema is found (helper
+    run standalone from a checkout that was never built) the settings degrade to
+    in-memory defaults: everything still works, nothing persists past the window.
+    """
+
+    def __init__(self) -> None:
+        self._settings = self._load_settings()
+        self._fallback: dict[str, str] = {}
+        if self._settings is None:
+            logger.info("no compiled GSettings schema found; "
+                        "preferences will not persist")
+
+    @staticmethod
+    def _load_settings() -> Gio.Settings | None:
+        here = Path(__file__).resolve().parent
+        for schema_dir in (here / "schemas", here.parent / "extension" / "schemas"):
+            if not (schema_dir / "gschemas.compiled").is_file():
+                continue
+            try:
+                source = Gio.SettingsSchemaSource.new_from_directory(
+                    str(schema_dir), None, True)
+                schema = source.lookup(SCHEMA_ID, False)
+                if schema is not None:
+                    return Gio.Settings.new_full(schema, None, None)
+            except GLib.Error as err:
+                logger.warning("could not load schema from %s: %s",
+                               schema_dir, err.message)
+        return None
+
+    def get(self, key: str) -> str:
+        if self._settings is not None:
+            return self._settings.get_string(key)
+        return self._fallback.get(key, "")
+
+    def set(self, key: str, value: str) -> None:
+        if self._settings is not None:
+            self._settings.set_string(key, value)
+        else:
+            self._fallback[key] = value
+
+    def save_dir(self) -> Path:
+        """Folder for Quick save, and the Save dialog's starting point.
+
+        An unset key means the default: the XDG Pictures dir plus a Loupie
+        subfolder. Neither is created here — the caller creates it only when
+        the user actually saves, so merely opening a capture never writes.
+        """
+        configured = self.get("save-directory")
+        if configured:
+            return Path(configured)
+        pictures = GLib.get_user_special_dir(
+            GLib.UserDirectory.DIRECTORY_PICTURES)
+        base = Path(pictures) if pictures else Path.home() / "Pictures"
+        return base / DEFAULT_SAVE_SUBDIR
+
+    def set_save_dir(self, path: Path) -> None:
+        self.set("save-directory", str(path))
+
+    def open_with(self) -> Gio.AppInfo | None:
+        """The remembered Open in… app, or None if unset or since uninstalled."""
+        app_id = self.get("open-with-app")
+        if not app_id:
+            return None
+        info = Gio.DesktopAppInfo.new(app_id)
+        if info is None:
+            logger.info("remembered app %s is gone; forgetting it", app_id)
+            self.set("open-with-app", "")
+        return info
+
+    def set_open_with(self, info: Gio.AppInfo | None) -> None:
+        self.set("open-with-app", (info.get_id() or "") if info else "")
+
 
 class PreviewWindow(Adw.ApplicationWindow):
     """Single-window viewer: header controls + scrollable, zoomable canvas."""
 
     def __init__(self, app: Adw.Application, image: Path, scale: float,
                  default_unit: str = 'logical',
-                 delete_on_close: bool = False) -> None:
+                 delete_on_close: bool = False,
+                 config: Config | None = None) -> None:
         super().__init__(application=app, title="Loupie")
         self._image = image
         self._scale = scale
         self._delete_on_close = delete_on_close
+        self._config = config or Config()
+        # Where this capture has been written to disk, if anywhere. Set by
+        # either save path and reused by Open in… so repeatedly handing the
+        # image to an editor doesn't litter the folder with identical copies.
+        self._persisted: Path | None = None
         self._zoom = 1.0
         self._grid_on = True
         self._rulers_on = True
@@ -64,6 +157,8 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._measure_on = False
         self._measure_start: tuple[float, float] | None = None
         self._measure_end: tuple[float, float] | None = None
+        self._picker_on = False
+        self._switches: dict[str, Gtk.Switch] = {}
 
         self.set_default_size(900, 700)
 
@@ -74,17 +169,22 @@ class PreviewWindow(Adw.ApplicationWindow):
 
         toast_overlay = Adw.ToastOverlay()
         self._toasts = toast_overlay
+        # Actions first: the header's buttons bind to them by name, and
+        # _sync_open_button() needs win.forget-app to already exist.
+        self._add_actions()
         self.set_content(self._build_layout(toast_overlay))
 
         self._add_scroll_zoom()
         self._add_measure_gesture()
+        self._add_picker_gesture()
         self._apply_zoom()
 
         # Ephemeral captures from the extension live in $XDG_RUNTIME_DIR; delete
         # the source on close so a capture of sensitive content does not linger
-        # for the rest of the session. The user keeps data only via Save/Copy,
-        # both of which work while the window is open. A PNG opened by hand from
-        # the CLI has no flag set and is never touched.
+        # for the rest of the session. The user keeps data only via Save, Copy,
+        # or Open in… (which persists a copy first), all of which work while the
+        # window is open. A PNG opened by hand from the CLI has no flag set and
+        # is never touched.
         if self._delete_on_close:
             self.connect("close-request", self._on_close_request)
 
@@ -159,6 +259,14 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._measure_btn.connect("toggled", self._on_measure_toggled)
         header.pack_start(self._measure_btn)
 
+        self._picker_btn = Gtk.ToggleButton()
+        self._picker_btn.set_icon_name("color-select-symbolic")
+        self._picker_btn.set_tooltip_text(
+            "Colour picker: click a pixel to copy its hex value")
+        self._picker_btn.set_active(self._picker_on)
+        self._picker_btn.connect("toggled", self._on_picker_toggled)
+        header.pack_start(self._picker_btn)
+
         view_btn = Gtk.MenuButton()
         view_btn.set_icon_name("view-more-symbolic")
         view_btn.set_tooltip_text("View options")
@@ -166,16 +274,46 @@ class PreviewWindow(Adw.ApplicationWindow):
         header.pack_start(view_btn)
 
         save = Gtk.Button.new_from_icon_name("document-save-symbolic")
-        save.set_tooltip_text("Save a copy…")
-        save.connect("clicked", lambda _b: self._save())
+        save.set_tooltip_text("Save a copy… (Ctrl+S)")
+        save.set_action_name("win.save-as")
         header.pack_end(save)
 
         copy_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
-        copy_btn.set_tooltip_text("Copy image to clipboard")
-        copy_btn.connect("clicked", lambda _b: self._copy())
+        copy_btn.set_tooltip_text("Copy image to clipboard (Ctrl+C)")
+        copy_btn.set_action_name("win.copy")
         header.pack_end(copy_btn)
 
+        # Primary click opens the remembered app (or asks, if there isn't one);
+        # the dropdown always offers the chooser and a way to forget the choice.
+        self._open_btn = Adw.SplitButton()
+        self._open_btn.set_action_name("win.open-with")
+        self._open_btn.set_menu_model(self._build_open_menu())
+        header.pack_end(self._open_btn)
+        self._sync_open_button()
+
         return header
+
+    def _build_open_menu(self) -> Gio.Menu:
+        menu = Gio.Menu()
+        menu.append("Open With Another App…", "win.open-with-chooser")
+        menu.append("Forget Chosen App", "win.forget-app")
+        return menu
+
+    def _sync_open_button(self) -> None:
+        """Point the split button at the remembered app, if there is one."""
+        info = self._config.open_with()
+        if info is None:
+            self._open_btn.set_icon_name("document-open-symbolic")
+            self._open_btn.set_tooltip_text("Open image in… (Ctrl+O)")
+        else:
+            icon = info.get_icon()
+            if icon is not None:
+                self._open_btn.set_child(Gtk.Image.new_from_gicon(icon))
+            else:
+                self._open_btn.set_icon_name("document-open-symbolic")
+            self._open_btn.set_tooltip_text(
+                f"Open image in {info.get_display_name()} (Ctrl+O)")
+        self._forget_action.set_enabled(info is not None)
 
     def _build_view_popover(self) -> Gtk.Popover:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -185,17 +323,27 @@ class PreviewWindow(Adw.ApplicationWindow):
         box.set_margin_end(8)
 
         box.append(self._switch_row(
-            "Pixel grid", self._grid_on, self._on_grid_switch))
+            "grid", "Pixel grid", self._grid_on, self._on_grid_switch))
         box.append(self._switch_row(
-            "Rulers", self._rulers_on, self._on_rulers_switch))
+            "rulers", "Rulers", self._rulers_on, self._on_rulers_switch))
         box.append(self._switch_row(
-            "CSS pixels", self._unit == 'logical', self._on_unit_switch))
+            "unit", "CSS pixels", self._unit == 'logical', self._on_unit_switch))
 
         popover = Gtk.Popover()
+
+        shortcuts = Gtk.Button(label="Keyboard Shortcuts")
+        shortcuts.add_css_class("flat")
+        shortcuts.set_action_name("win.shortcuts")
+        shortcuts.set_margin_top(4)
+        # Dismiss the popover ourselves; it would otherwise sit behind the
+        # modal shortcuts window until the user clicks away.
+        shortcuts.connect("clicked", lambda _b: popover.popdown())
+        box.append(shortcuts)
+
         popover.set_child(box)
         return popover
 
-    def _switch_row(self, label: str, active: bool,
+    def _switch_row(self, key: str, label: str, active: bool,
                     handler) -> Gtk.Box:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         row.set_margin_top(2)
@@ -207,6 +355,9 @@ class PreviewWindow(Adw.ApplicationWindow):
         sw.set_active(active)
         sw.set_valign(Gtk.Align.CENTER)
         sw.connect("notify::active", handler)
+        # Keep a handle so the keyboard shortcuts can flip the same switch the
+        # popover shows, rather than driving state behind the UI's back.
+        self._switches[key] = sw
         row.append(lbl)
         row.append(sw)
         return row
@@ -230,6 +381,108 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._measure_gesture.connect("drag-update", self._on_measure_update)
         self._measure_gesture.connect("drag-end", self._on_measure_end)
         self._canvas.add_controller(self._measure_gesture)
+
+    # -- actions and accelerators ---------------------------------------------
+
+    # action name -> (handler, accelerators). Bare letters are safe accels here:
+    # the window has no text entry, so nothing else can claim a keystroke.
+    def _action_table(self) -> tuple[tuple[str, object, list[str]], ...]:
+        return (
+            ("save-as",           lambda: self._save(),               ["<Ctrl>s"]),
+            ("quick-save",        lambda: self._quick_save(),         ["<Ctrl><Shift>s"]),
+            ("copy",              lambda: self._copy(),               ["<Ctrl>c"]),
+            ("open-with",         lambda: self._open_with(),          ["<Ctrl>o"]),
+            ("open-with-chooser", lambda: self._choose_app(),         ["<Ctrl><Shift>o"]),
+            ("forget-app",        lambda: self._forget_app(),         []),
+            ("zoom-in",           lambda: self._zoom_by(ZOOM_STEP),
+             ["<Ctrl>plus", "<Ctrl>equal", "plus", "equal", "KP_Add"]),
+            ("zoom-out",          lambda: self._zoom_by(1 / ZOOM_STEP),
+             ["<Ctrl>minus", "minus", "KP_Subtract"]),
+            ("zoom-reset",        lambda: self._set_zoom(1.0),
+             ["<Ctrl>0", "0", "KP_0"]),
+            ("toggle-measure",    lambda: self._flip(self._measure_btn),  ["m"]),
+            ("toggle-picker",     lambda: self._flip(self._picker_btn),   ["p"]),
+            ("toggle-grid",       lambda: self._flip_switch("grid"),      ["g"]),
+            ("toggle-rulers",     lambda: self._flip_switch("rulers"),    ["r"]),
+            ("toggle-unit",       lambda: self._flip_switch("unit"),      ["u"]),
+            ("shortcuts",         lambda: self._show_shortcuts(),
+             ["<Ctrl>question", "F1"]),
+            ("escape",            lambda: self._on_escape(),          ["Escape"]),
+            ("close",             lambda: self.close(),               ["<Ctrl>w"]),
+        )
+
+    def _add_actions(self) -> None:
+        app = self.get_application()
+        for name, handler, accels in self._action_table():
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _a, _p, fn=handler: fn())
+            self.add_action(action)
+            if name == "forget-app":
+                self._forget_action = action
+            if accels:
+                app.set_accels_for_action(f"win.{name}", accels)
+
+    @staticmethod
+    def _flip(button: Gtk.ToggleButton) -> None:
+        button.set_active(not button.get_active())
+
+    def _flip_switch(self, key: str) -> None:
+        sw = self._switches[key]
+        sw.set_active(not sw.get_active())
+
+    def _on_escape(self) -> None:
+        """Escape backs out of a mode first, and only closes if none is active."""
+        if self._measure_btn.get_active():
+            self._measure_btn.set_active(False)
+        elif self._picker_btn.get_active():
+            self._picker_btn.set_active(False)
+        else:
+            self.close()
+
+    def _show_shortcuts(self) -> None:
+        window = Gtk.ShortcutsWindow(modal=True, transient_for=self)
+        section = Gtk.ShortcutsSection(section_name="shortcuts", visible=True)
+        groups = (
+            ("Image", (
+                ("<Ctrl>s", "Save a copy…"),
+                ("<Ctrl><Shift>s", "Quick save to the Loupie folder"),
+                ("<Ctrl>c", "Copy image to clipboard"),
+                ("<Ctrl>o", "Open in the chosen app"),
+                ("<Ctrl><Shift>o", "Open with another app…"),
+            )),
+            ("Zoom", (
+                ("<Ctrl>plus", "Zoom in"),
+                ("<Ctrl>minus", "Zoom out"),
+                ("<Ctrl>0", "Reset to 1:1"),
+            )),
+            ("Tools", (
+                ("m", "Measure mode"),
+                ("p", "Colour picker"),
+                ("g", "Pixel grid"),
+                ("r", "Rulers"),
+                ("u", "CSS / device pixels"),
+            )),
+            ("Window", (
+                ("<Ctrl>question", "This list"),
+                ("Escape", "Leave the current mode, or close"),
+                ("<Ctrl>w", "Close"),
+            )),
+        )
+        for title, entries in groups:
+            group = Gtk.ShortcutsGroup(title=title, visible=True)
+            for accel, description in entries:
+                group.add_shortcut(Gtk.ShortcutsShortcut(
+                    accelerator=accel, title=description, visible=True))
+            section.add_group(group)
+        window.add_section(section)
+        window.present()
+
+    def _add_picker_gesture(self) -> None:
+        self._picker_gesture = Gtk.GestureClick.new()
+        self._picker_gesture.set_button(1)
+        self._picker_gesture.set_propagation_phase(Gtk.PropagationPhase.NONE)
+        self._picker_gesture.connect("pressed", self._on_picker_pressed)
+        self._canvas.add_controller(self._picker_gesture)
 
     # -- canvas drawing -------------------------------------------------------
 
@@ -441,10 +694,52 @@ class PreviewWindow(Adw.ApplicationWindow):
         phase = (Gtk.PropagationPhase.BUBBLE if self._measure_on
                  else Gtk.PropagationPhase.NONE)
         self._measure_gesture.set_propagation_phase(phase)
+        if self._measure_on and self._picker_btn.get_active():
+            self._picker_btn.set_active(False)
         if not self._measure_on:
             self._measure_start = None
             self._measure_end = None
             self._canvas.queue_draw()
+
+    # -- colour picker --------------------------------------------------------
+
+    def _on_picker_toggled(self, btn: Gtk.ToggleButton) -> None:
+        self._picker_on = btn.get_active()
+        phase = (Gtk.PropagationPhase.BUBBLE if self._picker_on
+                 else Gtk.PropagationPhase.NONE)
+        self._picker_gesture.set_propagation_phase(phase)
+        # Measure and picker both claim button-1 drags/clicks on the canvas;
+        # keep at most one active so their gestures never compete.
+        if self._picker_on and self._measure_btn.get_active():
+            self._measure_btn.set_active(False)
+
+    def _on_picker_pressed(self, _gesture: Gtk.GestureClick, _n: int,
+                           cx: float, cy: float) -> None:
+        sx = int(cx / self._zoom)
+        sy = int(cy / self._zoom)
+        if not (0 <= sx < self._src_w and 0 <= sy < self._src_h):
+            return
+        r, g, b = self._pixel_at(sx, sy)
+        hex_value = f"#{r:02X}{g:02X}{b:02X}"
+        self.get_clipboard().set(hex_value)
+        self._toast(f"{hex_value} · rgb({r}, {g}, {b}) — copied")
+
+    def _pixel_at(self, sx: int, sy: int) -> tuple[int, int, int]:
+        """Return the (R, G, B) of a source pixel, un-premultiplied.
+
+        Cairo's ARGB32 surface stores premultiplied BGRA in native byte order;
+        on little-endian hosts that is bytes [B, G, R, A] per pixel.
+        """
+        self._surface.flush()
+        data = self._surface.get_data()
+        stride = self._surface.get_stride()
+        off = sy * stride + sx * 4
+        b, g, r, a = data[off], data[off + 1], data[off + 2], data[off + 3]
+        if a not in (0, 255):
+            r = min(255, round(r * 255 / a))
+            g = min(255, round(g * 255 / a))
+            b = min(255, round(b * 255 / a))
+        return r, g, b
 
     # -- measure gesture ------------------------------------------------------
 
@@ -476,10 +771,19 @@ class PreviewWindow(Adw.ApplicationWindow):
 
     # -- actions --------------------------------------------------------------
 
+    def _default_name(self) -> str:
+        return f"loupe-{datetime.now():%Y-%m-%d-%H%M%S}.png"
+
     def _save(self) -> None:
         dialog = Gtk.FileDialog()
         dialog.set_title("Save a copy")
-        dialog.set_initial_name(f"loupe-{datetime.now():%Y-%m-%d-%H%M%S}.png")
+        dialog.set_initial_name(self._default_name())
+        folder = self._config.save_dir()
+        # Only point at the folder if it exists; a Gtk.FileDialog handed a
+        # missing initial_folder falls back to the last-used one anyway, but
+        # naming a directory we haven't created reads as a promise we didn't keep.
+        if folder.is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(str(folder)))
         dialog.save(self, None, self._on_save_chosen)
 
     def _on_save_chosen(self, dialog: Gtk.FileDialog,
@@ -491,14 +795,142 @@ class PreviewWindow(Adw.ApplicationWindow):
                 logger.warning("save dialog failed: %s", err.message)
                 self._toast(f"Save failed: {err.message}")
             return
+        if not self._copy_to(Path(dest.get_path())):
+            return
+        # Follow the user: the folder they just saved into becomes the folder
+        # the next dialog opens in and the one Quick save writes to.
+        parent = Path(dest.get_path()).parent
+        self._config.set_save_dir(parent)
+        self._saved_toast(Path(dest.get_path()))
+
+    def _quick_save(self) -> None:
+        dest = self._persist()
+        if dest is not None:
+            self._saved_toast(dest)
+
+    def _persist(self) -> Path | None:
+        """Write the capture into the save folder, and remember where.
+
+        Returns the destination, or None if the write failed (already toasted).
+        A capture already written this session is returned as-is rather than
+        copied again, so Quick save then Open in… yields one file, not two.
+        """
+        if self._persisted is not None and self._persisted.is_file():
+            return self._persisted
+        folder = self._config.save_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            logger.warning("could not create %s: %s", folder, err)
+            self._toast(f"Save failed: {err.strerror}")
+            return None
+        dest = self._unique_in(folder)
+        if not self._copy_to(dest):
+            return None
+        return dest
+
+    @staticmethod
+    def _unique_in(folder: Path) -> Path:
+        """A free filename in folder. The timestamp is second-resolution, so
+        two captures saved within the same second need the -2, -3 suffixes."""
+        stem = f"loupe-{datetime.now():%Y-%m-%d-%H%M%S}"
+        candidate = folder / f"{stem}.png"
+        n = 2
+        while candidate.exists():
+            candidate = folder / f"{stem}-{n}.png"
+            n += 1
+        return candidate
+
+    def _copy_to(self, dest: Path) -> bool:
         src = Gio.File.new_for_path(str(self._image))
         try:
-            src.copy(dest, Gio.FileCopyFlags.OVERWRITE, None, None)
+            src.copy(Gio.File.new_for_path(str(dest)),
+                     Gio.FileCopyFlags.OVERWRITE, None, None)
         except GLib.Error as err:
             logger.warning("copy failed: %s", err.message)
             self._toast(f"Save failed: {err.message}")
+            return False
+        self._persisted = dest
+        return True
+
+    def _saved_toast(self, dest: Path) -> None:
+        toast = Adw.Toast.new(f"Saved to {self._pretty(dest.parent)}")
+        toast.set_button_label("Show")
+        toast.connect("button-clicked", lambda _t: self._show_in_files(dest))
+        self._toasts.add_toast(toast)
+
+    @staticmethod
+    def _pretty(path: Path) -> str:
+        """Path relative to $HOME where possible — shorter, and keeps the
+        username out of a toast that may end up in a screenshot."""
+        try:
+            return f"~/{path.relative_to(Path.home())}"
+        except ValueError:
+            return str(path)
+
+    def _show_in_files(self, dest: Path) -> None:
+        launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(str(dest)))
+        launcher.open_containing_folder(self, None, None)
+
+    # -- open in another app --------------------------------------------------
+
+    def _open_with(self) -> None:
+        info = self._config.open_with()
+        if info is None:
+            self._choose_app()
             return
-        self._toast("Saved")
+        self._launch(info)
+
+    def _choose_app(self) -> None:
+        # Gtk.AppChooserDialog is deprecated (GTK 4.10) but is the only widget
+        # that reports *which* app was picked — the portal's app chooser
+        # deliberately doesn't, so it can't back a remembered choice. Picking
+        # here never calls set_as_default_for_type(), so the system's global
+        # handler for image/png is left alone.
+        dialog = Gtk.AppChooserDialog.new_for_content_type(
+            self, Gtk.DialogFlags.MODAL, CONTENT_TYPE)
+        dialog.set_heading("Open this capture with")
+        dialog.connect("response", self._on_app_chosen)
+        dialog.present()
+
+    def _on_app_chosen(self, dialog: Gtk.AppChooserDialog,
+                       response: int) -> None:
+        info = dialog.get_app_info() if response == Gtk.ResponseType.OK else None
+        dialog.destroy()
+        if info is None:
+            return
+        self._config.set_open_with(info)
+        self._sync_open_button()
+        self._launch(info)
+
+    def _forget_app(self) -> None:
+        self._config.set_open_with(None)
+        self._sync_open_button()
+        self._toast("Loupie will ask which app to use next time")
+
+    def _launch(self, info: Gio.AppInfo) -> None:
+        """Hand the capture to an external app.
+
+        The source PNG lives in $XDG_RUNTIME_DIR and is unlinked when this
+        window closes, so it is never what gets handed over: an editor would
+        lose the file mid-session, and anything saved back to that path would
+        vanish at logout. Persist a real copy first and open that instead.
+        """
+        dest = self._persist()
+        if dest is None:
+            return
+        try:
+            info.launch([Gio.File.new_for_path(str(dest))],
+                        self.get_display().get_app_launch_context())
+        except GLib.Error as err:
+            logger.warning("launch failed: %s", err.message)
+            self._toast(f"Couldn't open {info.get_display_name()}: {err.message}")
+            return
+        toast = Adw.Toast.new(
+            f"Opened in {info.get_display_name()} · {self._pretty(dest)}")
+        toast.set_button_label("Show")
+        toast.connect("button-clicked", lambda _t: self._show_in_files(dest))
+        self._toasts.add_toast(toast)
 
     def _copy(self) -> None:
         value = GObject.Value(Gdk.Texture, self._texture)
@@ -527,10 +959,12 @@ class PreviewApp(Adw.Application):
         self._scale = scale
         self._default_unit = default_unit
         self._delete_on_close = delete_on_close
+        self._config = Config()
 
     def do_activate(self) -> None:
         PreviewWindow(self, self._image, self._scale,
-                      self._default_unit, self._delete_on_close).present()
+                      self._default_unit, self._delete_on_close,
+                      self._config).present()
 
 
 def main(argv: list[str]) -> int:

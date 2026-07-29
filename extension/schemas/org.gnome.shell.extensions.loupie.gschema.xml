@@ -24,5 +24,25 @@
         on launch; the user can toggle per-session from the View popover.
       </description>
     </key>
+    <key name="save-directory" type="s">
+      <default>''</default>
+      <summary>Folder captures are saved into</summary>
+      <description>
+        Absolute path the helper's Save dialog opens in and Quick save writes
+        to. Empty means the built-in default, XDG Pictures/Loupie, created on
+        first save. Saving elsewhere via the dialog updates this key, so the
+        folder follows wherever the user last saved.
+      </description>
+    </key>
+    <key name="open-with-app" type="s">
+      <default>''</default>
+      <summary>Application used by the helper's Open in… action</summary>
+      <description>
+        Desktop file id (e.g. 'org.gimp.GIMP.desktop') of the app the helper
+        hands captures to. Loupie-local only: it is never written to the
+        system MIME defaults, so the user's global handler for image/png is
+        untouched. Empty means ask with the app chooser each time.
+      </description>
+    </key>
   </schema>
 </schemalist>

@@ -77,6 +77,18 @@ cmd_install() {
     require gnome-extensions
     [ -d "$SRC" ] || { err "source dir not found: $SRC"; exit 1; }
 
+    # A real directory at $DEST is a packed install (from 'pack', or from the
+    # extensions website). 'ln -sfn' would not replace it — it would silently
+    # create the link *inside* it, leaving the packed copy in charge while
+    # looking like the symlink succeeded. Refuse and let the user choose.
+    if [ ! -L "$DEST" ] && [ -e "$DEST" ]; then
+        err "$DEST already exists and is not a symlink (a packed install)."
+        err "Remove it first to switch to the dev symlink:"
+        err "    rm -rf ${DEST@Q}"
+        err "Or keep testing the packed path with '${0##*/} pack'."
+        exit 1
+    fi
+
     mkdir -p "$(dirname "$DEST")"
     ln -sfn "$SRC" "$DEST"
     log "linked $DEST -> $SRC"
@@ -159,7 +171,6 @@ cmd_pack() {
         capture.js \
         prefs.js \
         stylesheet.css \
-        icons/ \
         schemas/ )
     # Helper binary goes at the zip root (not under helper/).
     zip -j "$ZIP" "$HELPER/loupe-preview"
