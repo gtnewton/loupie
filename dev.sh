@@ -30,6 +30,11 @@ Usage: ${0##*/} <command>
 Development:
   install     Symlink the source into the extensions dir, compile schemas,
               and enable the extension in your dconf.
+  target      Add the running gnome-shell's major version to metadata.json's
+              shell-version list, if absent. Run this before 'install' or
+              'pack' when testing on a release Loupie does not claim yet —
+              the Shell will not load an extension whose version is missing.
+              Idempotent; revert with 'git checkout extension/metadata.json'.
   schemas     Recompile the GSettings schema (run after editing the gschema.xml).
   nested      Launch a nested Wayland gnome-shell with the extension loaded.
               Close its window to exit. This is the iteration loop.
@@ -45,6 +50,42 @@ Environment:
   LOUPE_NESTED_RES   Nested window size (default ${NESTED_RES}; honoured by
                      mutter where supported).
 EOF
+}
+
+# The running gnome-shell's major version, e.g. '50'. Since GNOME 45 that single
+# number is what metadata.json's shell-version must match; the minor is ignored.
+# Fails if gnome-shell is not on PATH (packaging from a non-GNOME box).
+shell_major() {
+    command -v gnome-shell >/dev/null 2>&1 || return 1
+    local v
+    v="$(gnome-shell --version 2>/dev/null | awk '{print $NF}' | cut -d. -f1)"
+    [ -n "$v" ] || return 1
+    printf '%s\n' "$v"
+}
+
+# Succeeds if metadata.json's shell-version list contains $1. Parsed as JSON
+# rather than grepped so a bare '46' elsewhere in the file can't fake a match.
+claims_version() {
+    python3 - "$SRC/metadata.json" "$1" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+sys.exit(0 if sys.argv[2] in data.get('shell-version', []) else 1)
+PY
+}
+
+# The Shell refuses to load an extension whose running version is absent from
+# shell-version, and says so only as an 'out of date' marker in the extensions
+# app — no log line, nothing in the journal. Say it here instead, where the
+# install actually happens.
+warn_if_unclaimed() {
+    command -v python3 >/dev/null 2>&1 || return 0
+    local major
+    major="$(shell_major)" || return 0
+    if ! claims_version "$major"; then
+        warn "metadata.json does not list shell-version ${major}; this Shell will"
+        warn "refuse to load Loupie. Run '${0##*/} target' first."
+    fi
 }
 
 # Enable by writing the uuid into dconf directly. 'gnome-extensions enable'
@@ -97,7 +138,53 @@ cmd_install() {
     log "compiled schemas"
 
     enable_extension
+    warn_if_unclaimed
     log "done. Run '${0##*/} nested' to test."
+}
+
+# Widen metadata.json to cover the Shell we are running on. This edits a tracked
+# file on purpose: shell-version is a claim of support, so the change should show
+# up in 'git diff' and be committed (once verified) or reverted (once it isn't) —
+# not hidden in a build step.
+cmd_target() {
+    require python3
+    local major
+    major="$(shell_major)" \
+        || { err "could not determine the gnome-shell version (not on PATH?)"; exit 1; }
+
+    local result
+    result="$(python3 - "$SRC/metadata.json" "$major" <<'PY'
+import json, re, sys
+from pathlib import Path
+
+path, major = Path(sys.argv[1]), sys.argv[2]
+data = json.loads(path.read_text())
+versions = data.get('shell-version', [])
+if major in versions:
+    print('unchanged', ' '.join(versions))
+    raise SystemExit
+versions.append(major)
+versions.sort(key=lambda v: [int(part) for part in v.split('.')])
+data['shell-version'] = versions
+
+# json.dumps would explode shell-version over one line per version. Collapse it
+# back so the only diff is the version added, not the whole file's shape.
+text = json.dumps(data, indent=2, ensure_ascii=False)
+text = re.sub(r'"shell-version": \[[^]]*\]',
+              '"shell-version": ' + json.dumps(versions), text)
+path.write_text(text + '\n')
+print('added', ' '.join(versions))
+PY
+)"
+
+    local state="${result%% *}" list="${result#* }"
+    if [ "$state" = "added" ]; then
+        log "added shell-version ${major}; now [${list}]"
+        warn "That is a support claim, not a test result. Verify with 'pack',"
+        warn "a re-login, and '${0##*/} logs' before committing it."
+    else
+        log "shell-version ${major} already listed; now [${list}]"
+    fi
 }
 
 cmd_schemas() {
@@ -177,6 +264,7 @@ cmd_pack() {
     log "wrote $ZIP ($(du -h "$ZIP" | cut -f1))"
 
     printf '\n'
+    warn_if_unclaimed
     local ans
     if [ -e "$DEST" ] || [ -L "$DEST" ]; then
         read -r -p "Re-install ${UUID} (replacing existing)? [y/N] " ans
@@ -216,6 +304,7 @@ cmd_pack() {
 main() {
     case "${1:-}" in
         install)        cmd_install ;;
+        target)         cmd_target ;;
         schemas)        cmd_schemas ;;
         nested)         cmd_nested ;;
         logs)           cmd_logs ;;

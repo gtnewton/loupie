@@ -34,7 +34,8 @@ that can switch between device pixels and CSS/logical pixels.
 
 ## Requirements
 
-- **GNOME Shell 46** (Wayland recommended).
+- **GNOME Shell 46–50** (Wayland recommended). Verified on 46; see
+  [Limitations](#limitations).
 - The preview helper is a Python 3 / GTK 4 app. You need:
   - Python 3.10+
   - PyGObject with GTK 4, libadwaita, and GDK 4 introspection data
@@ -159,6 +160,9 @@ GNOME Shell so you can restart freely without touching your real session.
 ./dev.sh install    # symlink source, compile schemas, enable in dconf
                     # (refuses if a packed install is already there — remove it
                     #  first, or keep testing via 'pack')
+./dev.sh target     # add the running Shell's major version to metadata.json's
+                    # shell-version, if absent — run it first on a GNOME release
+                    # Loupie does not claim yet
 ./dev.sh nested     # launch a nested gnome-shell with the extension loaded
 ./dev.sh logs       # follow gnome-shell logs, filtered to Loupie output
 ./dev.sh status     # show install/enable state
@@ -202,9 +206,13 @@ grabbed and the session locked.
   the pointer when it opens. Cross-monitor selection is not yet implemented.
 - Fractional-scale capture is implemented but only lightly tested; behaviour is
   validated at scale 1.
-- `shell-version` is set to `46` only — the capture path is pinned to the
-  GNOME 46 `Shell.Screenshot` signature and has not been tested on later
-  releases. Broaden it once verified.
+- `shell-version` lists `46`–`50`. GNOME Shell refuses to load an extension
+  whose running major version is absent from that list, so it has to be
+  extended for every GNOME release — there is no wildcard. Only 46 is fully
+  verified; the capture path is written against the GNOME 46
+  `Shell.Screenshot` signature. On a newer release, run `./dev.sh target` to
+  add it to the list, then `./dev.sh pack` and re-login to find out what
+  actually breaks.
 - The **Open in…** app chooser uses `Gtk.AppChooserDialog`, deprecated in GTK
   4.10 and due for removal in GTK 5. It is used deliberately: it is the only
   chooser that reports *which* app was picked, and the portal's replacement
