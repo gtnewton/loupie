@@ -96,14 +96,25 @@ class SelectionOverlay extends St.Widget {
     // pushModal() returns global.stage.grab(actor) on both 46 and 50 — always a
     // Clutter.Grab, never null — so the handle itself says nothing about whether
     // the seat was actually won, and a truthiness test would be dead code.
-    // mutter 50 removed Clutter.Grab.get_seat_state(); where it is gone we have
-    // no signal and proceed as if the grab took. That is the same position 46 is
-    // in whenever the check passes, so it costs no safety that close() doesn't
-    // already provide.
+    //
+    // 46 answers precisely: get_seat_state() reports which devices the grab
+    // actually holds, and anything short of ALL is a partial grab. mutter 50
+    // removed that method, leaving is_revoked() (present on both releases, so it
+    // is the common signal) as the closest thing. The two are not equivalent —
+    // "revoked" means the grab is not in effect, which does not catch a grab
+    // held over only some devices — so prefer the precise check where it exists.
+    //
+    // Caveat on the 50 path: it is unverified whether is_revoked() is accurate
+    // synchronously, this soon after the grab. If revocation is signalled
+    // asynchronously this always returns false and the check never fires, which
+    // is no worse than not checking, but is not a proven guard either. Testing
+    // it means genuinely contending the seat on 50.
     _seatFullyGrabbed() {
-        if (typeof this._grab.get_seat_state !== 'function')
-            return true;
-        return this._grab.get_seat_state() === Clutter.GrabState.ALL;
+        if (typeof this._grab.get_seat_state === 'function')
+            return this._grab.get_seat_state() === Clutter.GrabState.ALL;
+        if (typeof this._grab.is_revoked === 'function')
+            return !this._grab.is_revoked();
+        return true;
     }
 
     _setCrosshair() {
