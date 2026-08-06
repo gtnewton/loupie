@@ -9,8 +9,10 @@ preserves the monitor's true pixel density, so a region grabbed on a HiDPI /
 fractional-scale display is inspected at its real device pixels — with rulers
 that can switch between device pixels and CSS/logical pixels.
 
-> **Status:** verified on GNOME Shell 46 (Wayland) at scale 1. Fractional-scale
-> capture is implemented but only lightly tested; see [Limitations](#limitations).
+> **Status:** verified end to end on GNOME Shell 50 (Wayland) at scale 1, and on
+> 46 up to the release before cursor/grab handling was ported to cover both.
+> Fractional-scale capture is implemented but only lightly tested; see
+> [Limitations](#limitations).
 
 ## Features
 
@@ -34,8 +36,9 @@ that can switch between device pixels and CSS/logical pixels.
 
 ## Requirements
 
-- **GNOME Shell 46–50** (Wayland recommended). Verified on 46; see
-  [Limitations](#limitations).
+- **GNOME Shell 46–50** (Wayland recommended). Verified on 50, and on 46 before
+  the cross-version port; 47–49 are untested but use the same capability checks.
+  See [Limitations](#limitations).
 - The preview helper is a Python 3 / GTK 4 app. You need:
   - Python 3.10+
   - PyGObject with GTK 4, libadwaita, and GDK 4 introspection data
@@ -208,11 +211,19 @@ grabbed and the session locked.
   validated at scale 1.
 - `shell-version` lists `46`–`50`. GNOME Shell refuses to load an extension
   whose running major version is absent from that list, so it has to be
-  extended for every GNOME release — there is no wildcard. Only 46 is fully
-  verified; the capture path is written against the GNOME 46
-  `Shell.Screenshot` signature. On a newer release, run `./dev.sh target` to
+  extended for every GNOME release — there is no wildcard. 46 and 50 have both
+  been run; 47–49 have not. Where those releases differ the extension tests for
+  the capability rather than the version number, so the intermediate releases
+  should sort themselves out wherever a given change actually landed — but that
+  is reasoning, not a test result. On a newer release, run `./dev.sh target` to
   add it to the list, then `./dev.sh pack` and re-login to find out what
   actually breaks.
+- Cursor and modal-grab handling differ irreconcilably between 46 and 50: 46 has
+  `Meta.Cursor` and sets the cursor globally, while mutter 50 removed that enum,
+  moved it to `Clutter.CursorType`, and made the cursor a per-actor property.
+  `selection.js` detects `Clutter.CursorType` once and branches. Likewise
+  `Clutter.Grab.get_seat_state()` is gone on 50, leaving `is_revoked()` as a
+  less precise substitute — it cannot detect a grab held over only some devices.
 - The **Open in…** app chooser uses `Gtk.AppChooserDialog`, deprecated in GTK
   4.10 and due for removal in GTK 5. It is used deliberately: it is the only
   chooser that reports *which* app was picked, and the portal's replacement
