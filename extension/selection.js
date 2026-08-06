@@ -6,8 +6,9 @@
 //
 // The one rule that matters (plan Decisions Log #5): every exit path runs
 // close(), which pops the modal grab, restores the cursor, and destroys the
-// actor. close() is idempotent and never throws past the popModal, so an error
-// in a callback can't leave the seat grabbed and the session locked.
+// actor. close() is idempotent and pops the grab *before* anything that can
+// throw, so an error in a callback can't leave the seat grabbed and the
+// session locked.
 
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
@@ -20,6 +21,15 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 // A drag shorter than this many pixels on either axis is treated as a misfire
 // (e.g. a stray click), and cancels instead of committing.
 const MIN_SELECTION = 8;
+
+// Shell 46 and Shell 50 disagree about cursors, with no overlap: 46 has
+// Meta.Cursor and sets it globally via global.display.set_cursor(); mutter 50
+// dropped Meta.Cursor entirely, moved the enum to Clutter.CursorType, and made
+// the cursor a per-actor property (Clutter.Actor.set_cursor_type) — see
+// gnome-shell's own ui/screenshot.js on each release. Detect the capability
+// rather than the version number, so the releases in between (47-49) sort
+// themselves out wherever the switch actually landed.
+const HAS_ACTOR_CURSOR = Clutter.CursorType !== undefined;
 
 export const SelectionOverlay = GObject.registerClass(
 class SelectionOverlay extends St.Widget {
@@ -74,13 +84,40 @@ class SelectionOverlay extends St.Widget {
         this._grab = Main.pushModal(this, {
             actionMode: Shell.ActionMode.SYSTEM_MODAL,
         });
-        if (this._grab.get_seat_state() !== Clutter.GrabState.ALL) {
+        if (!this._seatFullyGrabbed()) {
             this.close();
             return false;
         }
-        global.display.set_cursor(Meta.Cursor.CROSSHAIR);
+        this._setCrosshair();
         global.stage.set_key_focus(this);
         return true;
+    }
+
+    // pushModal() returns global.stage.grab(actor) on both 46 and 50 — always a
+    // Clutter.Grab, never null — so the handle itself says nothing about whether
+    // the seat was actually won, and a truthiness test would be dead code.
+    // mutter 50 removed Clutter.Grab.get_seat_state(); where it is gone we have
+    // no signal and proceed as if the grab took. That is the same position 46 is
+    // in whenever the check passes, so it costs no safety that close() doesn't
+    // already provide.
+    _seatFullyGrabbed() {
+        if (typeof this._grab.get_seat_state !== 'function')
+            return true;
+        return this._grab.get_seat_state() === Clutter.GrabState.ALL;
+    }
+
+    _setCrosshair() {
+        if (HAS_ACTOR_CURSOR)
+            this.set_cursor_type(Clutter.CursorType.CROSSHAIR);
+        else
+            global.display.set_cursor(Meta.Cursor.CROSSHAIR);
+    }
+
+    // Only 46 needs an explicit restore: on 50 the cursor belongs to this actor,
+    // so destroy() drops it and there is no global state to undo.
+    _restoreCursor() {
+        if (!HAS_ACTOR_CURSOR)
+            global.display.set_cursor(Meta.Cursor.DEFAULT);
     }
 
     _monitorAtPointer() {
@@ -208,15 +245,20 @@ class SelectionOverlay extends St.Widget {
     // Idempotent teardown: release the grab, restore the cursor, destroy actors.
     // Called on commit, cancel, failed open, and extension disable. Fires no
     // callback itself, so disable() can force-close without re-entering them.
+    //
+    // Order is load-bearing: popModal() first, cursor restore after. The reverse
+    // is what wedged this on 50 — the cursor call threw on the dead Meta.Cursor
+    // and took popModal down with it, leaving the seat grabbed. Anything added
+    // to this teardown later belongs below the popModal for the same reason.
     close() {
         if (this._closed)
             return;
         this._closed = true;
         try {
             if (this._grab) {
-                global.display.set_cursor(Meta.Cursor.DEFAULT);
                 Main.popModal(this._grab);
                 this._grab = null;
+                this._restoreCursor();
             }
         } finally {
             this.destroy();
