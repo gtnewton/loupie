@@ -13,6 +13,15 @@ SRC="$SCRIPT_DIR/extension"
 HELPER="$SCRIPT_DIR/helper"
 DEST="$HOME/.local/share/gnome-shell/extensions/$UUID"
 ZIP="$SCRIPT_DIR/${UUID}.shell-extension.zip"
+# The helper installs these two itself on launch (see install_desktop_integration
+# in helper/loupe-preview); uninstall removes exactly these and nothing else.
+APP_ID="io.github.gtnewton.LoupePreview"
+APP_ICON="${APP_ID}.svg"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+APP_FILES=(
+    "$DATA_HOME/applications/${APP_ID}.desktop"
+    "$DATA_HOME/icons/hicolor/scalable/apps/${APP_ICON}"
+)
 NESTED_RES="${LOUPE_NESTED_RES:-1600x900}"
 
 log()  { printf '\033[1;34m[loupie]\033[0m %s\n' "$*"; }
@@ -237,6 +246,19 @@ cmd_uninstall() {
     else
         log "nothing to remove"
     fi
+    local f
+    for f in "${APP_FILES[@]}"; do
+        if [ -f "$f" ]; then
+            rm -f "$f"
+            log "removed $f"
+        fi
+    done
+    # Drop the removed icon from an existing cache, as the helper added it.
+    local theme="$DATA_HOME/icons/hicolor"
+    if [ -f "$theme/icon-theme.cache" ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache --quiet --force --ignore-theme-index "$theme" \
+            && log "rebuilt $theme/icon-theme.cache"
+    fi
 }
 
 # Build the distributable zip in the canonical GNOME layout (extension sources at
@@ -260,7 +282,7 @@ cmd_pack() {
         stylesheet.css \
         schemas/ )
     # Helper binary goes at the zip root (not under helper/).
-    zip -j "$ZIP" "$HELPER/loupe-preview"
+    zip -j "$ZIP" "$HELPER/loupe-preview" "$HELPER/$APP_ICON"
     log "wrote $ZIP ($(du -h "$ZIP" | cut -f1))"
 
     printf '\n'

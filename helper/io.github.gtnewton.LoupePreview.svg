@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <!-- Glass lens gradient -->
+    <linearGradient id="glass" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#99c1f1" />
+      <stop offset="100%" stop-color="#1a5fb4" />
+    </linearGradient>
+    <!-- Metallic housing gradient -->
+    <linearGradient id="metal" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f6f5f4" />
+      <stop offset="100%" stop-color="#9a9996" />
+    </linearGradient>
+  </defs>
+  
+  <!-- Rotate slightly for a dynamic, modern GNOME HIG appearance -->
+  <g transform="rotate(-35 64 64)">
+    
+    <!-- Drop shadow for depth -->
+    <path d="M 66,50 L 32,50 A 16,16 0 0,0 16,66 A 16,16 0 0,0 32,82 L 66,82 Z" fill="#000000" opacity="0.15" />
+    <circle cx="98" cy="66" r="26" fill="#000000" opacity="0.15" />
+
+    <!-- Protective Cover (Left side) -->
+    <path d="M 64,48 L 32,48 A 16,16 0 0,0 16,64 A 16,16 0 0,0 32,80 L 64,80 Z" fill="#241f31" />
+    <path d="M 64,52 L 32,52 A 12,12 0 0,0 20,64 A 12,12 0 0,0 32,76 L 64,76 Z" fill="#3d3846" />
+    
+    <!-- Lens Arm & Outer Ring (Right side) -->
+    <circle cx="96" cy="64" r="26" fill="url(#metal)" stroke="#77767b" stroke-width="2" />
+    <circle cx="96" cy="64" r="20" fill="#deddda" />
+    
+    <!-- Glass Lens -->
+    <circle cx="96" cy="64" r="18" fill="url(#glass)" />
+    
+    <!-- Glass Highlight / Reflection -->
+    <path d="M 84,54 A 14,14 0 0,1 106,54 A 16,16 0 0,0 84,72 Z" fill="#ffffff" opacity="0.6" />
+    
+    <!-- Hinge Mechanism -->
+    <circle cx="64" cy="64" r="10" fill="url(#metal)" stroke="#77767b" stroke-width="1.5" />
+    <circle cx="64" cy="64" r="4" fill="#5e5c64" />
+  </g>
+</svg>

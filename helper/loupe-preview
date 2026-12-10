@@ -13,10 +13,11 @@ Opens a PNG captured by the Loupie GNOME Shell extension. Features:
   - Eyedropper: click a pixel to read its colour; hex copied to clipboard
   - Ctrl+S saves to a set folder; Open in… hands the image to a chosen app (M9)
   - Pen: freehand annotation in a few preset colours and widths, with undo/redo
+  - Redact: drag a rectangle to pixelate it, coarsely enough to be unrecoverable
   - Keyboard shortcuts throughout; Ctrl+? lists them
 
 Header: zoom controls | measure toggle | eyedropper | pen + pen popover |
-        View popover | Open in… | Save | Copy.
+        redact | View popover | Open in… | Save | Copy.
 Pen popover: colour, width, undo/redo, clear.
 View popover: pixel grid, rulers, and CSS/device pixel unit.
 
@@ -29,6 +30,8 @@ from __future__ import annotations
 import argparse
 import io
 import logging
+import math
+import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -46,6 +49,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 logger = logging.getLogger("loupe-preview")
 
 APP_ID = "io.github.gtnewton.LoupePreview"
+ICON_FILE = f"{APP_ID}.svg"     # shipped next to this script
 
 ZOOM_MIN = 0.1
 ZOOM_MAX = 32.0
@@ -71,6 +75,10 @@ PEN_COLOURS = (
 PEN_WIDTHS = (("Thin", 2.0), ("Medium", 3.0), ("Thick", 6.0))
 DEFAULT_PEN_WIDTH = 3.0
 PEN_MIN_STEP = 0.5        # source px; closer points are dropped as noise
+# Redaction block size, logical px (× capture scale). Deliberately larger than
+# a line of UI text: depixelation tools (Depix and kin) recover text from
+# blocks small relative to the glyphs, and need several blocks per character.
+REDACT_BLOCK = 16
 
 SCHEMA_ID = "org.gnome.shell.extensions.loupie"
 CONTENT_TYPE = "image/png"
@@ -165,6 +173,7 @@ class Tool(Enum):
     MEASURE = auto()
     PICKER = auto()
     PEN = auto()
+    REDACT = auto()
 
 
 @dataclass(frozen=True)
@@ -174,6 +183,20 @@ class Stroke:
     rgba: tuple[float, float, float, float]
     width: float                       # source px
     points: tuple[tuple[float, float], ...]
+
+
+@dataclass(frozen=True)
+class Redaction:
+    """A pixelated rectangle, in whole source pixels so its edges never
+    blend redacted and original pixels."""
+    x: int
+    y: int
+    w: int
+    h: int
+    block: int                         # source px
+
+
+Mark = Stroke | Redaction
 
 
 def _hex_to_rgba(value: str) -> tuple[float, float, float, float]:
@@ -198,17 +221,19 @@ class PreviewWindow(Adw.ApplicationWindow):
         # either save path and reused by Open in… so repeatedly handing the
         # image to an editor doesn't litter the folder with identical copies.
         self._persisted: Path | None = None
-        # The strokes _persisted was written with. A capture drawn on since is
+        # The marks _persisted was written with. A capture drawn on since is
         # written to a new file, never over this one: Open in… may have handed
         # it to an editor, and overwriting would discard changes made there.
-        self._persisted_strokes: tuple[Stroke, ...] = ()
-        # (strokes, PNG bytes) of the last flatten, so Copy then Save don't
-        # encode twice.
-        self._flat_cache: tuple[tuple[Stroke, ...], bytes] | None = None
-        # Strokes last put on the clipboard. Copy counts as keeping the
+        self._persisted_marks: tuple[Mark, ...] = ()
+        # (marks, surface) and (marks, PNG bytes) of the last composite and
+        # its encoding. The composite is what the canvas shows and what every
+        # export writes, so it is built once per change, not once per frame.
+        self._composite_cache: tuple[tuple[Mark, ...], cairo.ImageSurface] | None = None
+        self._flat_cache: tuple[tuple[Mark, ...], bytes] | None = None
+        # Marks last put on the clipboard. Copy counts as keeping the
         # drawing: draw, copy, paste, close is the common flow, and asking
         # there would be friction for nothing.
-        self._copied_strokes: tuple[Stroke, ...] = ()
+        self._copied_marks: tuple[Mark, ...] = ()
         # Set once the user has answered the unsaved-drawing prompt, so the
         # close it triggers goes through.
         self._close_confirmed = False
@@ -224,14 +249,16 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._tool_gestures: dict[Tool, Gtk.Gesture] = {}
         self._measure_start: tuple[float, float] | None = None
         self._measure_end: tuple[float, float] | None = None
-        # Annotation history: each entry is the full stroke list after one
+        # Annotation history: each entry is the full mark list after one
         # change, so undo, redo and an undoable Clear are all just moving
-        # _history_pos. Strokes are immutable, so entries share them.
-        self._history: list[tuple[Stroke, ...]] = [()]
+        # _history_pos. Marks are immutable, so entries share them.
+        self._history: list[tuple[Mark, ...]] = [()]
         self._history_pos = 0
         self._pen_rgba = _hex_to_rgba(PEN_COLOURS[0][1])
         self._pen_width = DEFAULT_PEN_WIDTH       # logical px
         self._pen_points: list[tuple[float, float]] | None = None
+        self._redact_start: tuple[float, float] | None = None   # canvas px
+        self._redact_end: tuple[float, float] | None = None
         self._actions: dict[str, Gio.SimpleAction] = {}
         self._switches: dict[str, Gtk.Switch] = {}
 
@@ -253,6 +280,7 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._add_measure_gesture()
         self._add_picker_gesture()
         self._add_pen_gesture()
+        self._add_redact_gesture()
         self._sync_history_actions()
         self._apply_zoom()
 
@@ -347,6 +375,10 @@ class PreviewWindow(Adw.ApplicationWindow):
         pen_menu.set_popover(self._build_pen_popover())
         pen_box.append(pen_menu)
         header.pack_start(pen_box)
+
+        header.pack_start(self._tool_button(
+            Tool.REDACT, "view-conceal-symbolic",
+            "Redact: drag to pixelate a region (X)"))
 
         view_btn = Gtk.MenuButton()
         view_btn.set_icon_name("view-more-symbolic")
@@ -471,7 +503,7 @@ class PreviewWindow(Adw.ApplicationWindow):
                 ("edit-undo-symbolic", "win.undo", "Undo (Ctrl+Z)"),
                 ("edit-redo-symbolic", "win.redo", "Redo (Ctrl+Shift+Z)"),
                 ("edit-clear-all-symbolic", "win.clear-drawing",
-                 "Clear drawing")):
+                 "Clear drawing and redactions")):
             btn = Gtk.Button.new_from_icon_name(icon)
             btn.set_tooltip_text(tip)
             btn.set_action_name(action)
@@ -603,7 +635,9 @@ class PreviewWindow(Adw.ApplicationWindow):
             # where it didn't, so a stroke can't be left drawn but unrecorded.
             stroke = self._new_stroke(self._pen_points)
             self._pen_points = None
-            self._commit(self._strokes + (stroke,))
+            self._commit(self._marks + (stroke,))
+        if previous is Tool.REDACT and self._redact_start:
+            self._finish_redaction()      # same reasoning as the pen
         if previous is Tool.MEASURE:
             self._measure_start = None
             self._measure_end = None
@@ -630,6 +664,7 @@ class PreviewWindow(Adw.ApplicationWindow):
             ("toggle-measure",    lambda: self._toggle_tool(Tool.MEASURE), ["m"]),
             ("toggle-picker",     lambda: self._toggle_tool(Tool.PICKER),  ["p"]),
             ("toggle-pen",        lambda: self._toggle_tool(Tool.PEN),     ["d"]),
+            ("toggle-redact",     lambda: self._toggle_tool(Tool.REDACT),  ["x"]),
             ("undo",              lambda: self._move_history(-1),     ["<Ctrl>z"]),
             ("redo",              lambda: self._move_history(1),
              ["<Ctrl><Shift>z", "<Ctrl>y"]),
@@ -689,6 +724,7 @@ class PreviewWindow(Adw.ApplicationWindow):
                 ("m", "Measure mode"),
                 ("p", "Colour picker"),
                 ("d", "Pen"),
+                ("x", "Redact"),
                 ("g", "Pixel grid"),
                 ("r", "Rulers"),
                 ("u", "CSS / device pixels"),
@@ -723,13 +759,24 @@ class PreviewWindow(Adw.ApplicationWindow):
                      _w: int, _h: int, _data: object) -> None:
         cr.save()
         cr.scale(self._zoom, self._zoom)
-        cr.set_source_surface(self._surface, 0, 0)
+        base = self._composite()
+        cr.set_source_surface(base, 0, 0)
         cr.get_source().set_filter(
             cairo.Filter.NEAREST if self._zoom >= GRID_THRESHOLD
             else cairo.Filter.GOOD
         )
         cr.paint()
-        self._draw_strokes(cr)
+        # Marks in progress go on top of the composite; they join it when
+        # their drag ends.
+        if self._pen_points:
+            self._draw_stroke(cr, self._new_stroke(self._pen_points))
+        pending = self._pending_redaction()
+        if pending is not None:
+            self._pixelate(cr, base, pending)
+            cr.set_line_width(1.0 / self._zoom)
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.8)
+            cr.rectangle(pending.x, pending.y, pending.w, pending.h)
+            cr.stroke()
         if self._grid_on and self._zoom >= GRID_THRESHOLD:
             self._draw_grid(cr)
         cr.restore()
@@ -738,18 +785,70 @@ class PreviewWindow(Adw.ApplicationWindow):
             self._draw_measure_rect(cr)
 
     @property
-    def _strokes(self) -> tuple[Stroke, ...]:
-        """The committed strokes at the current point in undo history."""
+    def _marks(self) -> tuple[Mark, ...]:
+        """The committed marks (strokes and redactions) at the current point
+        in undo history, in the order they were made."""
         return self._history[self._history_pos]
 
-    def _draw_strokes(self, cr: cairo.Context) -> None:
-        """Draw committed strokes plus the one in progress, in source-pixel
-        space. Export uses _draw_stroke() directly and skips the in-progress
-        stroke, which isn't part of the image until the drag ends."""
-        for stroke in self._strokes:
-            self._draw_stroke(cr, stroke)
-        if self._pen_points:
-            self._draw_stroke(cr, self._new_stroke(self._pen_points))
+    def _composite(self) -> cairo.ImageSurface:
+        """The capture with every committed mark applied, at source size and
+        in the source's pixel format: exactly what an export contains.
+
+        Marks apply in order, so a redaction pixelates any stroke drawn
+        before it and a later stroke draws over it. With no marks this is
+        the source surface itself.
+        """
+        marks = self._marks
+        if not marks:
+            return self._surface
+        if self._composite_cache is not None and self._composite_cache[0] == marks:
+            return self._composite_cache[1]
+        out = cairo.ImageSurface(self._surface.get_format(),
+                                 self._src_w, self._src_h)
+        cr = cairo.Context(out)
+        cr.set_source_surface(self._surface, 0, 0)
+        cr.paint()
+        for mark in marks:
+            if isinstance(mark, Stroke):
+                self._draw_stroke(cr, mark)
+            else:
+                out.flush()
+                self._pixelate(cr, out, mark)
+        out.flush()
+        self._composite_cache = (marks, out)
+        return out
+
+    @staticmethod
+    def _pixelate(cr: cairo.Context, src: cairo.ImageSurface,
+                  r: Redaction) -> None:
+        """Paint r's region of src onto cr (source-pixel space) as flat
+        blocks, each the average of the pixels it covers.
+
+        Averaging matters: Filter.GOOD box-filters on downscale, so every
+        output pixel is a mean and no original pixel survives verbatim
+        (Filter.FAST would point-sample, copying real pixels through).
+        Sampling from a sub-surface keeps pixels outside r out of the means.
+        """
+        bw = max(1, -(-r.w // r.block))     # ceil division
+        bh = max(1, -(-r.h // r.block))
+        small = cairo.ImageSurface(cairo.FORMAT_ARGB32, bw, bh)
+        sc = cairo.Context(small)
+        sc.scale(bw / r.w, bh / r.h)
+        sc.set_source_surface(src.create_for_rectangle(r.x, r.y, r.w, r.h), 0, 0)
+        pattern = sc.get_source()
+        pattern.set_filter(cairo.Filter.GOOD)
+        pattern.set_extend(cairo.Extend.PAD)
+        sc.paint()
+        small.flush()
+        cr.save()
+        cr.rectangle(r.x, r.y, r.w, r.h)
+        cr.clip()
+        cr.translate(r.x, r.y)
+        cr.scale(r.w / bw, r.h / bh)
+        cr.set_source_surface(small, 0, 0)
+        cr.get_source().set_filter(cairo.Filter.NEAREST)
+        cr.paint()
+        cr.restore()
 
     @staticmethod
     def _draw_stroke(cr: cairo.Context, stroke: Stroke) -> None:
@@ -1000,7 +1099,7 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._on_pen_update(gesture, ox, oy)
         stroke = self._new_stroke(self._pen_points)
         self._pen_points = None
-        self._commit(self._strokes + (stroke,))
+        self._commit(self._marks + (stroke,))
 
     def _on_pen_colour(self, btn: Gtk.ToggleButton, value: str) -> None:
         if btn.get_active():
@@ -1013,10 +1112,10 @@ class PreviewWindow(Adw.ApplicationWindow):
             self._pen_width = width
             self._set_tool(Tool.PEN)
 
-    def _commit(self, strokes: tuple[Stroke, ...]) -> None:
+    def _commit(self, marks: tuple[Mark, ...]) -> None:
         """Record a new annotation state; drops any redo branch."""
         del self._history[self._history_pos + 1:]
-        self._history.append(strokes)
+        self._history.append(marks)
         self._history_pos += 1
         self._sync_history_actions()
         self._canvas.queue_draw()
@@ -1029,7 +1128,7 @@ class PreviewWindow(Adw.ApplicationWindow):
             self._canvas.queue_draw()
 
     def _clear_drawing(self) -> None:
-        if self._strokes:
+        if self._marks:
             self._commit(())       # undoable, unlike resetting the history
 
     def _sync_history_actions(self) -> None:
@@ -1037,7 +1136,59 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._actions["redo"].set_enabled(
             self._history_pos < len(self._history) - 1)
         self._actions["clear-drawing"].set_enabled(
-            bool(self._strokes))
+            bool(self._marks))
+
+    # -- redact ---------------------------------------------------------------
+
+    def _add_redact_gesture(self) -> None:
+        gesture = Gtk.GestureDrag.new()
+        gesture.connect("drag-begin", self._on_redact_begin)
+        gesture.connect("drag-update", self._on_redact_update)
+        gesture.connect("drag-end", self._on_redact_end)
+        self._add_tool_gesture(Tool.REDACT, gesture)
+
+    def _on_redact_begin(self, _gesture: Gtk.GestureDrag,
+                         x: float, y: float) -> None:
+        self._redact_start = (x, y)
+        self._redact_end = (x, y)
+
+    def _on_redact_update(self, _gesture: Gtk.GestureDrag,
+                          ox: float, oy: float) -> None:
+        if self._redact_start:
+            bx, by = self._redact_start
+            self._redact_end = (bx + ox, by + oy)
+            self._canvas.queue_draw()
+
+    def _on_redact_end(self, gesture: Gtk.GestureDrag,
+                       ox: float, oy: float) -> None:
+        # Also reached via reset() on a tool switch; the region is kept.
+        self._on_redact_update(gesture, ox, oy)
+        self._finish_redaction()
+
+    def _pending_redaction(self) -> Redaction | None:
+        """The rectangle being dragged, snapped outward to whole source
+        pixels and clipped to the image; None if empty."""
+        if not (self._redact_start and self._redact_end):
+            return None
+        (ax, ay), (bx, by) = self._redact_start, self._redact_end
+        z = self._zoom
+        x0 = max(0, math.floor(min(ax, bx) / z))
+        y0 = max(0, math.floor(min(ay, by) / z))
+        x1 = min(self._src_w, math.ceil(max(ax, bx) / z))
+        y1 = min(self._src_h, math.ceil(max(ay, by) / z))
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return None
+        block = max(2, round(REDACT_BLOCK * self._scale))
+        return Redaction(x0, y0, x1 - x0, y1 - y0, block)
+
+    def _finish_redaction(self) -> None:
+        pending = self._pending_redaction()
+        self._redact_start = None
+        self._redact_end = None
+        if pending is not None:
+            self._commit(self._marks + (pending,))
+        else:
+            self._canvas.queue_draw()
 
     # -- colour picker --------------------------------------------------------
 
@@ -1058,9 +1209,12 @@ class PreviewWindow(Adw.ApplicationWindow):
         Cairo's ARGB32 surface stores premultiplied BGRA in native byte order;
         on little-endian hosts that is bytes [B, G, R, A] per pixel.
         """
-        self._surface.flush()
-        data = self._surface.get_data()
-        stride = self._surface.get_stride()
+        # The composite, not the source: what you see is what you pick, and a
+        # redacted region must not give its original colours back.
+        surface = self._composite()
+        surface.flush()
+        data = surface.get_data()
+        stride = surface.get_stride()
         off = sy * stride + sx * 4
         b, g, r, a = data[off], data[off + 1], data[off + 2], data[off + 3]
         if a not in (0, 255):
@@ -1154,7 +1308,7 @@ class PreviewWindow(Adw.ApplicationWindow):
         is written and the old one left untouched.
         """
         if (self._persisted is not None and self._persisted.is_file()
-                and self._persisted_strokes == self._strokes):
+                and self._persisted_marks == self._marks):
             return self._persisted
         folder = self._config.save_dir()
         try:
@@ -1183,14 +1337,14 @@ class PreviewWindow(Adw.ApplicationWindow):
     def _write_to(self, dest: Path) -> bool:
         """Write the capture to dest, and remember it as the persisted copy.
 
-        Undrawn: a byte-for-byte copy of the source, no re-encode. Drawn on:
+        Unmarked: a byte-for-byte copy of the source, no re-encode. Marked:
         the flattened PNG, written via replace_contents (temp file + rename),
         so a failed write never leaves a truncated image at dest.
         """
-        strokes = self._strokes
+        marks = self._marks
         target = Gio.File.new_for_path(str(dest))
         try:
-            if not strokes:
+            if not marks:
                 Gio.File.new_for_path(str(self._image)).copy(
                     target, Gio.FileCopyFlags.OVERWRITE, None, None)
             else:
@@ -1202,31 +1356,22 @@ class PreviewWindow(Adw.ApplicationWindow):
             self._toast(f"Save failed: {err.message}")
             return False
         self._persisted = dest
-        self._persisted_strokes = strokes
+        self._persisted_marks = marks
         return True
 
     def _flattened_png(self) -> bytes:
-        """The capture with the current strokes burned in, as PNG bytes.
+        """The composite (capture with marks burned in) as PNG bytes.
 
-        Rendered at source resolution in the source's own pixel format, so the
-        export is the same size as the capture. Cairo writes no ancillary PNG
-        chunks; the Shell's captures carry nothing that matters.
+        Cairo writes no ancillary PNG chunks; the Shell's captures carry
+        nothing that matters.
         """
-        strokes = self._strokes
-        if self._flat_cache is not None and self._flat_cache[0] == strokes:
+        marks = self._marks
+        if self._flat_cache is not None and self._flat_cache[0] == marks:
             return self._flat_cache[1]
-        out = cairo.ImageSurface(self._surface.get_format(),
-                                 self._src_w, self._src_h)
-        cr = cairo.Context(out)
-        cr.set_source_surface(self._surface, 0, 0)
-        cr.paint()
-        for stroke in strokes:
-            self._draw_stroke(cr, stroke)
-        out.flush()
         buf = io.BytesIO()
-        out.write_to_png(buf)
+        self._composite().write_to_png(buf)
         png = buf.getvalue()
-        self._flat_cache = (strokes, png)
+        self._flat_cache = (marks, png)
         return png
 
     def _saved_toast(self, dest: Path) -> None:
@@ -1312,10 +1457,10 @@ class PreviewWindow(Adw.ApplicationWindow):
 
     def _copy(self) -> None:
         texture = self._texture
-        if self._strokes:
+        if self._marks:
             texture = Gdk.Texture.new_from_bytes(
                 GLib.Bytes.new(self._flattened_png()))
-        self._copied_strokes = self._strokes
+        self._copied_marks = self._marks
         value = GObject.Value(Gdk.Texture, texture)
         provider = Gdk.ContentProvider.new_for_value(value)
         self.get_clipboard().set_content(provider)
@@ -1326,9 +1471,9 @@ class PreviewWindow(Adw.ApplicationWindow):
 
     def _on_close_request(self, _window: Gtk.Window) -> bool:
         if not self._close_confirmed:
-            if self._pen_points:
-                # Closed mid-stroke (Ctrl+W during a drag): commit it, so the
-                # check below sees everything that is on screen.
+            if self._pen_points or self._redact_start:
+                # Closed mid-drag (Ctrl+W during a stroke or redaction):
+                # commit it, so the check below sees everything on screen.
                 self._set_tool(Tool.NONE)
             if self._unsaved_drawing():
                 self._confirm_close()
@@ -1342,19 +1487,20 @@ class PreviewWindow(Adw.ApplicationWindow):
         return False  # don't inhibit the close
 
     def _unsaved_drawing(self) -> bool:
-        """True if the current drawing exists only in this window: not in
-        the file last saved, and not what was last copied."""
-        strokes = self._strokes
-        if not strokes:
+        """True if the current marks exist only in this window: not in the
+        file last saved, and not what was last copied."""
+        marks = self._marks
+        if not marks:
             return False
         saved = (self._persisted is not None and self._persisted.is_file()
-                 and self._persisted_strokes == strokes)
-        return not saved and self._copied_strokes != strokes
+                 and self._persisted_marks == marks)
+        return not saved and self._copied_marks != marks
 
     def _confirm_close(self) -> None:
         dialog = Adw.AlertDialog(
-            heading="Save your drawing?",
-            body=("The drawing on this capture hasn't been saved or copied. "
+            heading="Save your changes?",
+            body=("The drawing or redaction on this capture hasn't been saved "
+                  "or copied. "
                   "Save puts it in "
                   f"{self._pretty(self._config.save_dir())}."))
         dialog.add_response("cancel", "Cancel")
@@ -1396,6 +1542,94 @@ class PreviewApp(Adw.Application):
                       self._config).present()
 
 
+def install_desktop_integration(helper: Path) -> None:
+    """Install the icon and .desktop entry that give the window its icon.
+
+    On Wayland the Shell finds a window's icon through the .desktop file named
+    after its app ID; a window cannot set its own. Installing the extension
+    runs no install step, so the helper does it, under the user's data dir,
+    rewriting a file only when its content differs. NoDisplay keeps the entry
+    out of the app grid: launched bare, the helper has no image to open.
+    Failure only costs the icon, so it is logged and never raised.
+    """
+    icon_src = helper.parent / ICON_FILE
+    if not icon_src.is_file():
+        logger.debug("no %s beside %s; skipping desktop integration",
+                     ICON_FILE, helper)
+        return
+    data = Path(GLib.get_user_data_dir())
+    # Desktop Entry spec quoting for Exec, in two layers: backslash-escape the
+    # four characters special inside double quotes, then double every
+    # backslash, because the key file's own string unescaping runs first.
+    quoted = "".join("\\" + c if c in '"`$\\' else c for c in str(helper))
+    exec_path = quoted.replace("\\", "\\\\")
+    desktop = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Loupie\n"
+        "Comment=Inspect a Loupie screen capture\n"
+        f'Exec="{exec_path}" %f\n'
+        f"Icon={APP_ID}\n"
+        "Terminal=false\n"
+        "NoDisplay=true\n"
+        "Categories=Graphics;Viewer;\n"
+    ).encode()
+    # Icon first: the Shell resolves Icon= when it reads the .desktop file.
+    for dest, content in (
+            (data / "icons/hicolor/scalable/apps" / ICON_FILE,
+             icon_src.read_bytes()),
+            (data / "applications" / f"{APP_ID}.desktop", desktop)):
+        try:
+            if dest.is_file() and dest.read_bytes() == content:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".tmp")
+            tmp.write_bytes(content)
+            tmp.replace(dest)
+            logger.info("installed %s", dest)
+        except OSError as err:
+            logger.warning("could not install %s: %s", dest, err)
+    _refresh_icon_cache(data / "icons/hicolor",
+                        data / "icons/hicolor/scalable/apps" / ICON_FILE)
+
+
+def _refresh_icon_cache(theme_dir: Path, icon: Path) -> None:
+    """Rebuild theme_dir's icon cache if it predates icon.
+
+    Where an icon-theme.cache exists, GTK and the Shell look icons up in it
+    alone, so an icon added after the cache was built is invisible until it
+    is rebuilt. Only an existing cache is touched; without one, icons are
+    found by scanning and nothing needs doing. The cache is derived data, so
+    rebuilding it loses nothing.
+    """
+    cache = theme_dir / "icon-theme.cache"
+    try:
+        if not (cache.is_file() and icon.is_file()
+                and cache.stat().st_mtime < icon.stat().st_mtime):
+            return
+    except OSError:
+        return
+    for tool in ("gtk4-update-icon-cache", "gtk-update-icon-cache"):
+        try:
+            result = subprocess.run(
+                [tool, "--quiet", "--force", "--ignore-theme-index",
+                 str(theme_dir)],
+                capture_output=True, text=True, timeout=30, check=False)
+        except FileNotFoundError:
+            continue
+        except (OSError, subprocess.TimeoutExpired) as err:
+            logger.warning("%s failed: %s", tool, err)
+            return
+        if result.returncode == 0:
+            logger.info("rebuilt %s", cache)
+        else:
+            logger.warning("%s exited %d: %s", tool, result.returncode,
+                           result.stderr.strip())
+        return
+    logger.warning("no gtk-update-icon-cache; icon may not show until %s "
+                   "is rebuilt", cache)
+
+
 def main(argv: list[str]) -> int:
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="Inspect a Loupie capture.")
@@ -1412,6 +1646,8 @@ def main(argv: list[str]) -> int:
 
     if not args.image.is_file():
         parser.error(f"not a file: {args.image}")
+
+    install_desktop_integration(Path(__file__).resolve())
 
     app = PreviewApp(args.image, args.scale, args.default_unit,
                      args.delete_on_close)
