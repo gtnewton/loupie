@@ -3,17 +3,20 @@
 
 Opens a PNG captured by the Loupie GNOME Shell extension. Features:
   - Display-only zoom with +/- buttons and Ctrl+scroll (M4)
-  - Save (Gio.File.copy, no re-encode) and copy to clipboard (M4)
+  - Save (Gio.File.copy, no re-encode) and copy to clipboard (M4); once drawn
+    on, Save/Copy/Open in… export a flattened PNG instead
   - Pixel grid at zoom ≥ 8× with nearest-neighbour rendering (M6)
   - x/y rulers in source-pixel ticks, auto-spaced, scroll-synced (M7)
   - Device-vs-logical/CSS-pixel toggle for rulers and measure (M7)
   - Click-drag measure mode: width × height readout via toast (M7)
   - Eyedropper: click a pixel to read its colour; hex copied to clipboard
   - Ctrl+S saves to a set folder; Open in… hands the image to a chosen app (M9)
+  - Pen: freehand annotation in a few preset colours and widths, with undo/redo
   - Keyboard shortcuts throughout; Ctrl+? lists them
 
-Header: zoom controls | measure toggle | eyedropper | View popover |
-        Open in… | Save | Copy.
+Header: zoom controls | measure toggle | eyedropper | pen + pen popover |
+        View popover | Open in… | Save | Copy.
+Pen popover: colour, width, undo/redo, clear.
 View popover: pixel grid, rulers, and CSS/device pixel unit.
 
 Usage:
@@ -23,9 +26,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import io
 import logging
 import sys
+from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum, auto
 from pathlib import Path
 
 import cairo
@@ -49,6 +55,21 @@ RULER_SIZE = 24
 TICK_INTERVALS = (1, 5, 10, 50, 100, 200, 500, 1000)
 MIN_LABEL_SPACING = 50
 GRID_OPACITY = 0.4        # 0.0–1.0; higher = more contrast, lower = subtler
+
+# Pen presets: GNOME HIG palette. Red first: it is the default and the
+# conventional mark-up colour; yellow is for captures of dark interfaces.
+PEN_COLOURS = (
+    ("Red",    "#e01b24"),
+    ("Yellow", "#f6d32d"),
+    ("Blue",   "#3584e4"),
+    ("Black",  "#000000"),
+    ("White",  "#ffffff"),
+)
+# Widths in logical pixels; multiplied by the capture's scale factor so a
+# stroke looks the same weight on a 2x capture as on a 1x one.
+PEN_WIDTHS = (("Thin", 2.0), ("Medium", 3.0), ("Thick", 6.0))
+DEFAULT_PEN_WIDTH = 3.0
+PEN_MIN_STEP = 0.5        # source px; closer points are dropped as noise
 
 SCHEMA_ID = "org.gnome.shell.extensions.loupie"
 CONTENT_TYPE = "image/png"
@@ -137,6 +158,29 @@ class Config:
         self.set("open-with-app", (info.get_id() or "") if info else "")
 
 
+class Tool(Enum):
+    """Canvas tools that claim primary-button input. At most one is active."""
+    NONE = auto()
+    MEASURE = auto()
+    PICKER = auto()
+    PEN = auto()
+
+
+@dataclass(frozen=True)
+class Stroke:
+    """One pen stroke, in source-pixel coordinates so it is independent of
+    zoom and maps 1:1 onto the image when flattened for export."""
+    rgba: tuple[float, float, float, float]
+    width: float                       # source px
+    points: tuple[tuple[float, float], ...]
+
+
+def _hex_to_rgba(value: str) -> tuple[float, float, float, float]:
+    rgba = Gdk.RGBA()
+    rgba.parse(value)
+    return (rgba.red, rgba.green, rgba.blue, rgba.alpha)
+
+
 class PreviewWindow(Adw.ApplicationWindow):
     """Single-window viewer: header controls + scrollable, zoomable canvas."""
 
@@ -153,14 +197,34 @@ class PreviewWindow(Adw.ApplicationWindow):
         # either save path and reused by Open in… so repeatedly handing the
         # image to an editor doesn't litter the folder with identical copies.
         self._persisted: Path | None = None
+        # The strokes _persisted was written with. A capture drawn on since is
+        # written to a new file, never over this one: Open in… may have handed
+        # it to an editor, and overwriting would discard changes made there.
+        self._persisted_strokes: tuple[Stroke, ...] = ()
+        # (strokes, PNG bytes) of the last flatten, so Copy then Save don't
+        # encode twice.
+        self._flat_cache: tuple[tuple[Stroke, ...], bytes] | None = None
         self._zoom = 1.0
         self._grid_on = True
         self._rulers_on = True
         self._unit = default_unit
-        self._measure_on = False
+        # Each tool has a header toggle and a canvas gesture, registered by
+        # _tool_button() and _add_tool_gesture(); _set_tool() keeps all three
+        # in step, so no tool needs to know about any other.
+        self._tool = Tool.NONE
+        self._tool_buttons: dict[Tool, Gtk.ToggleButton] = {}
+        self._tool_gestures: dict[Tool, Gtk.Gesture] = {}
         self._measure_start: tuple[float, float] | None = None
         self._measure_end: tuple[float, float] | None = None
-        self._picker_on = False
+        # Annotation history: each entry is the full stroke list after one
+        # change, so undo, redo and an undoable Clear are all just moving
+        # _history_pos. Strokes are immutable, so entries share them.
+        self._history: list[tuple[Stroke, ...]] = [()]
+        self._history_pos = 0
+        self._pen_rgba = _hex_to_rgba(PEN_COLOURS[0][1])
+        self._pen_width = DEFAULT_PEN_WIDTH       # logical px
+        self._pen_points: list[tuple[float, float]] | None = None
+        self._actions: dict[str, Gio.SimpleAction] = {}
         self._switches: dict[str, Gtk.Switch] = {}
 
         self.set_default_size(900, 700)
@@ -180,6 +244,8 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._add_scroll_zoom()
         self._add_measure_gesture()
         self._add_picker_gesture()
+        self._add_pen_gesture()
+        self._sync_history_actions()
         self._apply_zoom()
 
         # Ephemeral captures from the extension live in $XDG_RUNTIME_DIR; delete
@@ -255,20 +321,24 @@ class PreviewWindow(Adw.ApplicationWindow):
         zoom_in.connect("clicked", lambda _b: self._zoom_by(ZOOM_STEP))
         header.pack_start(zoom_in)
 
-        self._measure_btn = Gtk.ToggleButton()
-        self._measure_btn.set_icon_name("draw-rectangle-symbolic")
-        self._measure_btn.set_tooltip_text("Measure mode: drag to measure a region")
-        self._measure_btn.set_active(self._measure_on)
-        self._measure_btn.connect("toggled", self._on_measure_toggled)
-        header.pack_start(self._measure_btn)
+        header.pack_start(self._tool_button(
+            Tool.MEASURE, "draw-rectangle-symbolic",
+            "Measure mode: drag to measure a region"))
+        header.pack_start(self._tool_button(
+            Tool.PICKER, "color-select-symbolic",
+            "Colour picker: click a pixel to copy its hex value"))
 
-        self._picker_btn = Gtk.ToggleButton()
-        self._picker_btn.set_icon_name("color-select-symbolic")
-        self._picker_btn.set_tooltip_text(
-            "Colour picker: click a pixel to copy its hex value")
-        self._picker_btn.set_active(self._picker_on)
-        self._picker_btn.connect("toggled", self._on_picker_toggled)
-        header.pack_start(self._picker_btn)
+        # Pen toggle and its options, linked so they read as one control.
+        pen_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        pen_box.add_css_class("linked")
+        pen_box.append(self._tool_button(
+            Tool.PEN, "document-edit-symbolic", "Pen: drag to draw (D)"))
+        pen_menu = Gtk.MenuButton()
+        pen_menu.set_icon_name("pan-down-symbolic")
+        pen_menu.set_tooltip_text("Pen colour, width and undo")
+        pen_menu.set_popover(self._build_pen_popover())
+        pen_box.append(pen_menu)
+        header.pack_start(pen_box)
 
         view_btn = Gtk.MenuButton()
         view_btn.set_icon_name("view-more-symbolic")
@@ -353,6 +423,78 @@ class PreviewWindow(Adw.ApplicationWindow):
         popover.set_child(box)
         return popover
 
+    def _build_pen_popover(self) -> Gtk.Popover:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{side}")(8)
+
+        colours = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        first: Gtk.ToggleButton | None = None
+        for name, value in PEN_COLOURS:
+            btn = Gtk.ToggleButton()
+            btn.set_tooltip_text(name)
+            btn.set_child(self._swatch(value))
+            if first is None:
+                first = btn
+                btn.set_active(True)
+            else:
+                btn.set_group(first)
+            btn.connect("toggled", self._on_pen_colour, value)
+            colours.append(btn)
+        box.append(colours)
+
+        widths = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        widths.add_css_class("linked")
+        widths.set_homogeneous(True)
+        first = None
+        for name, width in PEN_WIDTHS:
+            btn = Gtk.ToggleButton(label=name)
+            if first is None:
+                first = btn
+            else:
+                btn.set_group(first)
+            btn.set_active(width == DEFAULT_PEN_WIDTH)
+            btn.connect("toggled", self._on_pen_width, width)
+            widths.append(btn)
+        box.append(widths)
+
+        edits = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        for icon, action, tip in (
+                ("edit-undo-symbolic", "win.undo", "Undo (Ctrl+Z)"),
+                ("edit-redo-symbolic", "win.redo", "Redo (Ctrl+Shift+Z)"),
+                ("edit-clear-all-symbolic", "win.clear-drawing",
+                 "Clear drawing")):
+            btn = Gtk.Button.new_from_icon_name(icon)
+            btn.set_tooltip_text(tip)
+            btn.set_action_name(action)
+            edits.append(btn)
+        box.append(edits)
+
+        popover = Gtk.Popover()
+        popover.set_child(box)
+        return popover
+
+    @staticmethod
+    def _swatch(value: str) -> Gtk.DrawingArea:
+        r, g, b, a = _hex_to_rgba(value)
+
+        def draw(_area: Gtk.DrawingArea, cr: cairo.Context,
+                 w: int, h: int, _data: object) -> None:
+            radius = min(w, h) / 2 - 1
+            cr.arc(w / 2, h / 2, radius, 0, 2 * 3.141592653589793)
+            cr.set_source_rgba(r, g, b, a)
+            cr.fill_preserve()
+            # Hairline edge so white and black both read on any theme.
+            cr.set_source_rgba(0.5, 0.5, 0.5, 0.8)
+            cr.set_line_width(1.0)
+            cr.stroke()
+
+        area = Gtk.DrawingArea()
+        area.set_content_width(16)
+        area.set_content_height(16)
+        area.set_draw_func(draw, None)
+        return area
+
     def _switch_row(self, key: str, label: str, active: bool,
                     handler) -> Gtk.Box:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
@@ -384,13 +526,72 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._scroller.add_controller(pinch)
 
     def _add_measure_gesture(self) -> None:
-        self._measure_gesture = Gtk.GestureDrag.new()
-        self._measure_gesture.set_button(1)
-        self._measure_gesture.set_propagation_phase(Gtk.PropagationPhase.NONE)
-        self._measure_gesture.connect("drag-begin", self._on_measure_begin)
-        self._measure_gesture.connect("drag-update", self._on_measure_update)
-        self._measure_gesture.connect("drag-end", self._on_measure_end)
-        self._canvas.add_controller(self._measure_gesture)
+        gesture = Gtk.GestureDrag.new()
+        gesture.connect("drag-begin", self._on_measure_begin)
+        gesture.connect("drag-update", self._on_measure_update)
+        gesture.connect("drag-end", self._on_measure_end)
+        self._add_tool_gesture(Tool.MEASURE, gesture)
+
+    def _add_tool_gesture(self, tool: Tool, gesture: Gtk.Gesture) -> None:
+        """Attach a tool's primary-button gesture to the canvas, dormant
+        until _set_tool() selects that tool."""
+        gesture.set_button(1)
+        gesture.set_propagation_phase(Gtk.PropagationPhase.NONE)
+        self._canvas.add_controller(gesture)
+        self._tool_gestures[tool] = gesture
+
+    # -- tool selection -------------------------------------------------------
+
+    def _tool_button(self, tool: Tool, icon: str,
+                     tooltip: str) -> Gtk.ToggleButton:
+        btn = Gtk.ToggleButton()
+        btn.set_icon_name(icon)
+        btn.set_tooltip_text(tooltip)
+        btn.connect("toggled", self._on_tool_toggled, tool)
+        self._tool_buttons[tool] = btn
+        return btn
+
+    def _on_tool_toggled(self, btn: Gtk.ToggleButton, tool: Tool) -> None:
+        # _set_tool() itself flips buttons, which re-enters here; both cases
+        # are no-ops because self._tool has already been updated by then.
+        if btn.get_active():
+            self._set_tool(tool)
+        elif self._tool is tool:
+            self._set_tool(Tool.NONE)
+
+    def _toggle_tool(self, tool: Tool) -> None:
+        self._set_tool(Tool.NONE if self._tool is tool else tool)
+
+    def _set_tool(self, tool: Tool) -> None:
+        """Make tool the only one receiving canvas input.
+
+        Not a Gtk.ToggleButton group: a grouped toggle can't be switched off
+        by clicking it again, and "no tool" must stay reachable from the header.
+        """
+        if tool is self._tool:
+            return
+        previous, self._tool = self._tool, tool
+        for t, gesture in self._tool_gestures.items():
+            if t is tool:
+                gesture.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+            else:
+                # reset() drops a drag in progress, so switching tools by
+                # keyboard mid-drag doesn't leave a half-finished gesture.
+                gesture.reset()
+                gesture.set_propagation_phase(Gtk.PropagationPhase.NONE)
+        for t, btn in self._tool_buttons.items():
+            btn.set_active(t is tool)
+        if previous is Tool.PEN and self._pen_points:
+            # Keep a stroke interrupted by a tool switch. Normally reset()
+            # above already ended it through drag-end; this covers the case
+            # where it didn't, so a stroke can't be left drawn but unrecorded.
+            stroke = self._new_stroke(self._pen_points)
+            self._pen_points = None
+            self._commit(self._strokes + (stroke,))
+        if previous is Tool.MEASURE:
+            self._measure_start = None
+            self._measure_end = None
+            self._canvas.queue_draw()
 
     # -- actions and accelerators ---------------------------------------------
 
@@ -410,8 +611,13 @@ class PreviewWindow(Adw.ApplicationWindow):
              ["<Ctrl>minus", "minus", "KP_Subtract"]),
             ("zoom-reset",        lambda: self._set_zoom(1.0),
              ["<Ctrl>0", "0", "KP_0"]),
-            ("toggle-measure",    lambda: self._flip(self._measure_btn),  ["m"]),
-            ("toggle-picker",     lambda: self._flip(self._picker_btn),   ["p"]),
+            ("toggle-measure",    lambda: self._toggle_tool(Tool.MEASURE), ["m"]),
+            ("toggle-picker",     lambda: self._toggle_tool(Tool.PICKER),  ["p"]),
+            ("toggle-pen",        lambda: self._toggle_tool(Tool.PEN),     ["d"]),
+            ("undo",              lambda: self._move_history(-1),     ["<Ctrl>z"]),
+            ("redo",              lambda: self._move_history(1),
+             ["<Ctrl><Shift>z", "<Ctrl>y"]),
+            ("clear-drawing",     lambda: self._clear_drawing(),      []),
             ("toggle-grid",       lambda: self._flip_switch("grid"),      ["g"]),
             ("toggle-rulers",     lambda: self._flip_switch("rulers"),    ["r"]),
             ("toggle-unit",       lambda: self._flip_switch("unit"),      ["u"]),
@@ -427,25 +633,20 @@ class PreviewWindow(Adw.ApplicationWindow):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", lambda _a, _p, fn=handler: fn())
             self.add_action(action)
+            self._actions[name] = action
             if name == "forget-app":
                 self._forget_action = action
             if accels:
                 app.set_accels_for_action(f"win.{name}", accels)
-
-    @staticmethod
-    def _flip(button: Gtk.ToggleButton) -> None:
-        button.set_active(not button.get_active())
 
     def _flip_switch(self, key: str) -> None:
         sw = self._switches[key]
         sw.set_active(not sw.get_active())
 
     def _on_escape(self) -> None:
-        """Escape backs out of a mode first, and only closes if none is active."""
-        if self._measure_btn.get_active():
-            self._measure_btn.set_active(False)
-        elif self._picker_btn.get_active():
-            self._picker_btn.set_active(False)
+        """Escape backs out of a tool first, and only closes if none is active."""
+        if self._tool is not Tool.NONE:
+            self._set_tool(Tool.NONE)
         else:
             self.close()
 
@@ -468,9 +669,14 @@ class PreviewWindow(Adw.ApplicationWindow):
             ("Tools", (
                 ("m", "Measure mode"),
                 ("p", "Colour picker"),
+                ("d", "Pen"),
                 ("g", "Pixel grid"),
                 ("r", "Rulers"),
                 ("u", "CSS / device pixels"),
+            )),
+            ("Drawing", (
+                ("<Ctrl>z", "Undo"),
+                ("<Ctrl><Shift>z", "Redo"),
             )),
             ("Window", (
                 ("<Ctrl>question", "This list"),
@@ -488,11 +694,9 @@ class PreviewWindow(Adw.ApplicationWindow):
         window.present()
 
     def _add_picker_gesture(self) -> None:
-        self._picker_gesture = Gtk.GestureClick.new()
-        self._picker_gesture.set_button(1)
-        self._picker_gesture.set_propagation_phase(Gtk.PropagationPhase.NONE)
-        self._picker_gesture.connect("pressed", self._on_picker_pressed)
-        self._canvas.add_controller(self._picker_gesture)
+        gesture = Gtk.GestureClick.new()
+        gesture.connect("pressed", self._on_picker_pressed)
+        self._add_tool_gesture(Tool.PICKER, gesture)
 
     # -- canvas drawing -------------------------------------------------------
 
@@ -506,12 +710,53 @@ class PreviewWindow(Adw.ApplicationWindow):
             else cairo.Filter.GOOD
         )
         cr.paint()
+        self._draw_strokes(cr)
         if self._grid_on and self._zoom >= GRID_THRESHOLD:
             self._draw_grid(cr)
         cr.restore()
 
-        if self._measure_on and self._measure_start and self._measure_end:
+        if self._tool is Tool.MEASURE and self._measure_start and self._measure_end:
             self._draw_measure_rect(cr)
+
+    @property
+    def _strokes(self) -> tuple[Stroke, ...]:
+        """The committed strokes at the current point in undo history."""
+        return self._history[self._history_pos]
+
+    def _draw_strokes(self, cr: cairo.Context) -> None:
+        """Draw committed strokes plus the one in progress, in source-pixel
+        space. Export uses _draw_stroke() directly and skips the in-progress
+        stroke, which isn't part of the image until the drag ends."""
+        for stroke in self._strokes:
+            self._draw_stroke(cr, stroke)
+        if self._pen_points:
+            self._draw_stroke(cr, self._new_stroke(self._pen_points))
+
+    @staticmethod
+    def _draw_stroke(cr: cairo.Context, stroke: Stroke) -> None:
+        pts = stroke.points
+        cr.set_source_rgba(*stroke.rgba)
+        cr.set_line_width(stroke.width)
+        cr.set_line_cap(cairo.LineCap.ROUND)
+        cr.set_line_join(cairo.LineJoin.ROUND)
+        cr.move_to(*pts[0])
+        if len(pts) < 3:
+            # One point is a click: a zero-length segment with round caps
+            # draws a dot.
+            cr.line_to(*pts[-1])
+        else:
+            # Smooth through the midpoints of successive segments, using each
+            # recorded point as a quadratic control point (expressed as the
+            # equivalent cubic, since cairo has no quadratic curve_to).
+            x0, y0 = pts[0]
+            for (cx, cy), (nx, ny) in zip(pts[1:-1], pts[2:]):
+                mx, my = (cx + nx) / 2, (cy + ny) / 2
+                cr.curve_to(x0 + 2 / 3 * (cx - x0), y0 + 2 / 3 * (cy - y0),
+                            mx + 2 / 3 * (cx - mx), my + 2 / 3 * (cy - my),
+                            mx, my)
+                x0, y0 = mx, my
+            cr.line_to(*pts[-1])
+        cr.stroke()
 
     def _draw_grid(self, cr: cairo.Context) -> None:
         cr.set_line_width(1.0 / self._zoom)
@@ -697,31 +942,85 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._x_ruler.queue_draw()
         self._y_ruler.queue_draw()
 
-    # -- measure toggle -------------------------------------------------------
+    # -- pen ------------------------------------------------------------------
 
-    def _on_measure_toggled(self, btn: Gtk.ToggleButton) -> None:
-        self._measure_on = btn.get_active()
-        phase = (Gtk.PropagationPhase.BUBBLE if self._measure_on
-                 else Gtk.PropagationPhase.NONE)
-        self._measure_gesture.set_propagation_phase(phase)
-        if self._measure_on and self._picker_btn.get_active():
-            self._picker_btn.set_active(False)
-        if not self._measure_on:
-            self._measure_start = None
-            self._measure_end = None
+    def _add_pen_gesture(self) -> None:
+        gesture = Gtk.GestureDrag.new()
+        gesture.connect("drag-begin", self._on_pen_begin)
+        gesture.connect("drag-update", self._on_pen_update)
+        gesture.connect("drag-end", self._on_pen_end)
+        self._add_tool_gesture(Tool.PEN, gesture)
+
+    def _new_stroke(self, points: list[tuple[float, float]]) -> Stroke:
+        return Stroke(self._pen_rgba, self._pen_width * self._scale,
+                      tuple(points))
+
+    def _on_pen_begin(self, _gesture: Gtk.GestureDrag,
+                      x: float, y: float) -> None:
+        self._pen_points = [(x / self._zoom, y / self._zoom)]
+        self._canvas.queue_draw()
+
+    def _on_pen_update(self, gesture: Gtk.GestureDrag,
+                       ox: float, oy: float) -> None:
+        if self._pen_points is None:
+            return
+        _ok, bx, by = gesture.get_start_point()
+        pt = ((bx + ox) / self._zoom, (by + oy) / self._zoom)
+        lx, ly = self._pen_points[-1]
+        if abs(pt[0] - lx) + abs(pt[1] - ly) < PEN_MIN_STEP:
+            return
+        self._pen_points.append(pt)
+        self._canvas.queue_draw()
+
+    def _on_pen_end(self, gesture: Gtk.GestureDrag,
+                    ox: float, oy: float) -> None:
+        # Also reached via gesture.reset() when the tool is switched
+        # mid-stroke; what has been drawn so far is kept, not discarded.
+        if self._pen_points is None:
+            return
+        self._on_pen_update(gesture, ox, oy)
+        stroke = self._new_stroke(self._pen_points)
+        self._pen_points = None
+        self._commit(self._strokes + (stroke,))
+
+    def _on_pen_colour(self, btn: Gtk.ToggleButton, value: str) -> None:
+        if btn.get_active():
+            self._pen_rgba = _hex_to_rgba(value)
+            # Picking a colour means you're about to draw.
+            self._set_tool(Tool.PEN)
+
+    def _on_pen_width(self, btn: Gtk.ToggleButton, width: float) -> None:
+        if btn.get_active():
+            self._pen_width = width
+            self._set_tool(Tool.PEN)
+
+    def _commit(self, strokes: tuple[Stroke, ...]) -> None:
+        """Record a new annotation state; drops any redo branch."""
+        del self._history[self._history_pos + 1:]
+        self._history.append(strokes)
+        self._history_pos += 1
+        self._sync_history_actions()
+        self._canvas.queue_draw()
+
+    def _move_history(self, step: int) -> None:
+        pos = self._history_pos + step
+        if 0 <= pos < len(self._history):
+            self._history_pos = pos
+            self._sync_history_actions()
             self._canvas.queue_draw()
 
-    # -- colour picker --------------------------------------------------------
+    def _clear_drawing(self) -> None:
+        if self._strokes:
+            self._commit(())       # undoable, unlike resetting the history
 
-    def _on_picker_toggled(self, btn: Gtk.ToggleButton) -> None:
-        self._picker_on = btn.get_active()
-        phase = (Gtk.PropagationPhase.BUBBLE if self._picker_on
-                 else Gtk.PropagationPhase.NONE)
-        self._picker_gesture.set_propagation_phase(phase)
-        # Measure and picker both claim button-1 drags/clicks on the canvas;
-        # keep at most one active so their gestures never compete.
-        if self._picker_on and self._measure_btn.get_active():
-            self._measure_btn.set_active(False)
+    def _sync_history_actions(self) -> None:
+        self._actions["undo"].set_enabled(self._history_pos > 0)
+        self._actions["redo"].set_enabled(
+            self._history_pos < len(self._history) - 1)
+        self._actions["clear-drawing"].set_enabled(
+            bool(self._strokes))
+
+    # -- colour picker --------------------------------------------------------
 
     def _on_picker_pressed(self, _gesture: Gtk.GestureClick, _n: int,
                            cx: float, cy: float) -> None:
@@ -813,7 +1112,7 @@ class PreviewWindow(Adw.ApplicationWindow):
                 logger.warning("save dialog failed: %s", err.message)
                 self._toast(f"Save failed: {err.message}")
             return
-        if not self._copy_to(Path(dest.get_path())):
+        if not self._write_to(Path(dest.get_path())):
             return
         # Deliberately does not touch save-directory. A one-off save elsewhere
         # should not repoint where Ctrl+S writes; the save folder is a setting,
@@ -830,10 +1129,13 @@ class PreviewWindow(Adw.ApplicationWindow):
         """Write the capture into the save folder, and remember where.
 
         Returns the destination, or None if the write failed (already toasted).
-        A capture already written this session is returned as-is rather than
-        copied again, so Ctrl+S then Open in… yields one file, not two.
+        A capture already written this session, with the same drawing on it, is
+        returned as-is rather than written again, so Ctrl+S then Open in…
+        yields one file, not two. If the drawing has changed since, a new file
+        is written and the old one left untouched.
         """
-        if self._persisted is not None and self._persisted.is_file():
+        if (self._persisted is not None and self._persisted.is_file()
+                and self._persisted_strokes == self._strokes):
             return self._persisted
         folder = self._config.save_dir()
         try:
@@ -843,7 +1145,7 @@ class PreviewWindow(Adw.ApplicationWindow):
             self._toast(f"Save failed: {err.strerror}")
             return None
         dest = self._unique_in(folder)
-        if not self._copy_to(dest):
+        if not self._write_to(dest):
             return None
         return dest
 
@@ -859,17 +1161,54 @@ class PreviewWindow(Adw.ApplicationWindow):
             n += 1
         return candidate
 
-    def _copy_to(self, dest: Path) -> bool:
-        src = Gio.File.new_for_path(str(self._image))
+    def _write_to(self, dest: Path) -> bool:
+        """Write the capture to dest, and remember it as the persisted copy.
+
+        Undrawn: a byte-for-byte copy of the source, no re-encode. Drawn on:
+        the flattened PNG, written via replace_contents (temp file + rename),
+        so a failed write never leaves a truncated image at dest.
+        """
+        strokes = self._strokes
+        target = Gio.File.new_for_path(str(dest))
         try:
-            src.copy(Gio.File.new_for_path(str(dest)),
-                     Gio.FileCopyFlags.OVERWRITE, None, None)
+            if not strokes:
+                Gio.File.new_for_path(str(self._image)).copy(
+                    target, Gio.FileCopyFlags.OVERWRITE, None, None)
+            else:
+                target.replace_contents(
+                    self._flattened_png(), None, False,
+                    Gio.FileCreateFlags.REPLACE_DESTINATION, None)
         except GLib.Error as err:
-            logger.warning("copy failed: %s", err.message)
+            logger.warning("write to %s failed: %s", dest, err.message)
             self._toast(f"Save failed: {err.message}")
             return False
         self._persisted = dest
+        self._persisted_strokes = strokes
         return True
+
+    def _flattened_png(self) -> bytes:
+        """The capture with the current strokes burned in, as PNG bytes.
+
+        Rendered at source resolution in the source's own pixel format, so the
+        export is the same size as the capture. Cairo writes no ancillary PNG
+        chunks; the Shell's captures carry nothing that matters.
+        """
+        strokes = self._strokes
+        if self._flat_cache is not None and self._flat_cache[0] == strokes:
+            return self._flat_cache[1]
+        out = cairo.ImageSurface(self._surface.get_format(),
+                                 self._src_w, self._src_h)
+        cr = cairo.Context(out)
+        cr.set_source_surface(self._surface, 0, 0)
+        cr.paint()
+        for stroke in strokes:
+            self._draw_stroke(cr, stroke)
+        out.flush()
+        buf = io.BytesIO()
+        out.write_to_png(buf)
+        png = buf.getvalue()
+        self._flat_cache = (strokes, png)
+        return png
 
     def _saved_toast(self, dest: Path) -> None:
         # Full path, not just the folder: with a silent Ctrl+S the toast is the
@@ -953,7 +1292,11 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._toasts.add_toast(toast)
 
     def _copy(self) -> None:
-        value = GObject.Value(Gdk.Texture, self._texture)
+        texture = self._texture
+        if self._strokes:
+            texture = Gdk.Texture.new_from_bytes(
+                GLib.Bytes.new(self._flattened_png()))
+        value = GObject.Value(Gdk.Texture, texture)
         provider = Gdk.ContentProvider.new_for_value(value)
         self.get_clipboard().set_content(provider)
         self._toast("Copied")
