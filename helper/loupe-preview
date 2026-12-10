@@ -4,7 +4,8 @@
 Opens a PNG captured by the Loupie GNOME Shell extension. Features:
   - Display-only zoom with +/- buttons and Ctrl+scroll (M4)
   - Save (Gio.File.copy, no re-encode) and copy to clipboard (M4); once drawn
-    on, Save/Copy/Open in… export a flattened PNG instead
+    on, Save/Copy/Open in… export a flattened PNG instead; closing with a
+    drawing that was neither saved nor copied asks first
   - Pixel grid at zoom ≥ 8× with nearest-neighbour rendering (M6)
   - x/y rulers in source-pixel ticks, auto-spaced, scroll-synced (M7)
   - Device-vs-logical/CSS-pixel toggle for rulers and measure (M7)
@@ -204,6 +205,13 @@ class PreviewWindow(Adw.ApplicationWindow):
         # (strokes, PNG bytes) of the last flatten, so Copy then Save don't
         # encode twice.
         self._flat_cache: tuple[tuple[Stroke, ...], bytes] | None = None
+        # Strokes last put on the clipboard. Copy counts as keeping the
+        # drawing: draw, copy, paste, close is the common flow, and asking
+        # there would be friction for nothing.
+        self._copied_strokes: tuple[Stroke, ...] = ()
+        # Set once the user has answered the unsaved-drawing prompt, so the
+        # close it triggers goes through.
+        self._close_confirmed = False
         self._zoom = 1.0
         self._grid_on = True
         self._rulers_on = True
@@ -253,9 +261,9 @@ class PreviewWindow(Adw.ApplicationWindow):
         # for the rest of the session. The user keeps data only via Save, Copy,
         # or Open in… (which persists a copy first), all of which work while the
         # window is open. A PNG opened by hand from the CLI has no flag set and
-        # is never touched.
-        if self._delete_on_close:
-            self.connect("close-request", self._on_close_request)
+        # is never touched. The handler is always connected: it also guards
+        # against closing on an unsaved drawing.
+        self.connect("close-request", self._on_close_request)
 
     # -- layout ---------------------------------------------------------------
 
@@ -470,8 +478,14 @@ class PreviewWindow(Adw.ApplicationWindow):
             edits.append(btn)
         box.append(edits)
 
+        # Not autohide: a normal popover closes on the next outside click and
+        # swallows it, so picking a colour then drawing cost an extra click.
+        # This one stays open as a palette while drawing, and is closed by its
+        # arrow, by Escape, or by switching away from the pen (_set_tool).
         popover = Gtk.Popover()
+        popover.set_autohide(False)
         popover.set_child(box)
+        self._pen_popover = popover
         return popover
 
     @staticmethod
@@ -581,6 +595,8 @@ class PreviewWindow(Adw.ApplicationWindow):
                 gesture.set_propagation_phase(Gtk.PropagationPhase.NONE)
         for t, btn in self._tool_buttons.items():
             btn.set_active(t is tool)
+        if tool is not Tool.PEN and self._pen_popover.get_visible():
+            self._pen_popover.popdown()   # pen palette means nothing elsewhere
         if previous is Tool.PEN and self._pen_points:
             # Keep a stroke interrupted by a tool switch. Normally reset()
             # above already ended it through drag-end; this covers the case
@@ -644,8 +660,11 @@ class PreviewWindow(Adw.ApplicationWindow):
         sw.set_active(not sw.get_active())
 
     def _on_escape(self) -> None:
-        """Escape backs out of a tool first, and only closes if none is active."""
-        if self._tool is not Tool.NONE:
+        """Escape backs out one level at a time: the pen palette, then the
+        active tool, then the window."""
+        if self._pen_popover.get_visible():
+            self._pen_popover.popdown()
+        elif self._tool is not Tool.NONE:
             self._set_tool(Tool.NONE)
         else:
             self.close()
@@ -680,7 +699,7 @@ class PreviewWindow(Adw.ApplicationWindow):
             )),
             ("Window", (
                 ("<Ctrl>question", "This list"),
-                ("Escape", "Leave the current mode, or close"),
+                ("Escape", "Close the pen palette, leave the current tool, or close"),
                 ("<Ctrl>w", "Close"),
             )),
         )
@@ -1296,6 +1315,7 @@ class PreviewWindow(Adw.ApplicationWindow):
         if self._strokes:
             texture = Gdk.Texture.new_from_bytes(
                 GLib.Bytes.new(self._flattened_png()))
+        self._copied_strokes = self._strokes
         value = GObject.Value(Gdk.Texture, texture)
         provider = Gdk.ContentProvider.new_for_value(value)
         self.get_clipboard().set_content(provider)
@@ -1305,11 +1325,57 @@ class PreviewWindow(Adw.ApplicationWindow):
         self._toasts.add_toast(Adw.Toast.new(message))
 
     def _on_close_request(self, _window: Gtk.Window) -> bool:
-        try:
-            self._image.unlink(missing_ok=True)
-        except OSError as err:
-            logger.warning("could not delete capture %s: %s", self._image, err)
+        if not self._close_confirmed:
+            if self._pen_points:
+                # Closed mid-stroke (Ctrl+W during a drag): commit it, so the
+                # check below sees everything that is on screen.
+                self._set_tool(Tool.NONE)
+            if self._unsaved_drawing():
+                self._confirm_close()
+                return True   # inhibit; the dialog closes us if told to
+        if self._delete_on_close:
+            try:
+                self._image.unlink(missing_ok=True)
+            except OSError as err:
+                logger.warning("could not delete capture %s: %s",
+                               self._image, err)
         return False  # don't inhibit the close
+
+    def _unsaved_drawing(self) -> bool:
+        """True if the current drawing exists only in this window: not in
+        the file last saved, and not what was last copied."""
+        strokes = self._strokes
+        if not strokes:
+            return False
+        saved = (self._persisted is not None and self._persisted.is_file()
+                 and self._persisted_strokes == strokes)
+        return not saved and self._copied_strokes != strokes
+
+    def _confirm_close(self) -> None:
+        dialog = Adw.AlertDialog(
+            heading="Save your drawing?",
+            body=("The drawing on this capture hasn't been saved or copied. "
+                  "Save puts it in "
+                  f"{self._pretty(self._config.save_dir())}."))
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("discard", "Discard")
+        dialog.add_response("save", "Save")
+        dialog.set_response_appearance(
+            "discard", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_appearance(
+            "save", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("save")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_close_response)
+        dialog.present(self)
+
+    def _on_close_response(self, _dialog: Adw.AlertDialog,
+                           response: str) -> None:
+        if response == "save" and self._persist() is None:
+            return   # write failed and was toasted; stay open
+        if response in ("save", "discard"):
+            self._close_confirmed = True
+            self.close()
 
 
 class PreviewApp(Adw.Application):
