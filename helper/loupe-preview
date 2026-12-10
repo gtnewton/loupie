@@ -695,14 +695,37 @@ class PreviewWindow(Adw.ApplicationWindow):
         sw.set_active(not sw.get_active())
 
     def _on_escape(self) -> None:
-        """Escape backs out one level at a time: the pen palette, then the
-        active tool, then the window."""
-        if self._pen_popover.get_visible():
+        """Escape backs out one level at a time: a drag in progress, then the
+        pen palette, then the active tool, then the window. It never removes a
+        finished mark; that is Ctrl+Z."""
+        if self._cancel_drag():
+            pass
+        elif self._pen_popover.get_visible():
             self._pen_popover.popdown()
         elif self._tool is not Tool.NONE:
             self._set_tool(Tool.NONE)
         else:
             self.close()
+
+    def _cancel_drag(self) -> bool:
+        """Abandon a pen stroke, redaction or measurement mid-drag, leaving
+        the tool active. Returns False if no drag was in progress.
+
+        Unlike a tool switch, which keeps a partial mark, Escape discards it.
+        State is cleared before reset(): reset() ends the gesture through its
+        drag-end handler, which then finds nothing to commit or report.
+        """
+        if (self._pen_points is None and self._redact_start is None
+                and self._measure_start is None):
+            return False
+        self._pen_points = None
+        self._redact_start = self._redact_end = None
+        self._measure_start = self._measure_end = None
+        gesture = self._tool_gestures.get(self._tool)
+        if gesture is not None:
+            gesture.reset()
+        self._canvas.queue_draw()
+        return True
 
     def _show_shortcuts(self) -> None:
         window = Gtk.ShortcutsWindow(modal=True, transient_for=self)
@@ -735,7 +758,7 @@ class PreviewWindow(Adw.ApplicationWindow):
             )),
             ("Window", (
                 ("<Ctrl>question", "This list"),
-                ("Escape", "Close the pen palette, leave the current tool, or close"),
+                ("Escape", "Cancel a drag, close the pen palette, leave the tool, or close"),
                 ("<Ctrl>w", "Close"),
             )),
         )
